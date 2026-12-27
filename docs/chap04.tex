@@ -1,0 +1,415 @@
+% !TeX root = ../main.tex
+\chapter{面向输出稀疏的SME多向量点积优化}
+\label{chap:chapter4}
+
+采样稠密矩阵乘法（Sampled Dense--Dense Matrix Multiplication，SDDMM）根据给定稀疏结构，只计算稠密矩阵乘积中的指定位置。与SpMM直接利用稀疏值参与乘加不同，SDDMM的输入操作数可以均为稠密矩阵，稀疏结构用于确定需要生成的点积及其输出位置。该计算广泛存在于图注意力和稀疏注意力等场景，其主要开销来自大量长度相同、地址分散的小粒度点积。
+
+Arm SME的二维外积适合生成规则结果块，但一般采样结构不能保证块内具有足够高的有效位置比例。为避免计算未采样位置，本章采用SME多向量乘加，将多个采样位置的点积组织为批量任务。预处理在局部行窗口内识别公共目标列，使多个源行复用同一组右操作数；对于其余采样位置，先在行内组批以共享左操作数，再对行尾剩余位置进行跨行组批。不同任务通过ZA分组累加和软件流水统一执行。这些单线程任务与内核进一步作为第\ref{chap:chapter5}章共享队列并行调度的执行基础。
+
+本章依次介绍计算语义与数据布局、批量点积内核、面向稀疏结构的任务组织、ZA软件流水。实验部分分别考察单线程执行性能、各项优化的贡献和共享$B$列块的结构覆盖率。
+
+\section{SDDMM计算特征与优化思路}
+
+\subsection{采样点积的计算特征与外积映射局限}
+
+设左矩阵$A\in\mathbb{R}^{M\times D}$、右矩阵$B\in\mathbb{R}^{D\times N}$，采样矩阵$P\in\{0,1\}^{M\times N}$的非零位置集合为
+\begin{equation}
+ \Omega=\{(i,j)\mid P_{ij}\neq0\}.
+\end{equation}
+本文将$\Omega$中的每个非零位置$(i,j)$称为一个采样位置。SDDMM对每个采样位置计算一个点积：
+\begin{equation}
+ s_{ij}=\sum_{f=0}^{D-1}A_{if}B_{fj},\qquad(i,j)\in\Omega.
+ \label{eq:sddmm-definition}
+\end{equation}
+令$E=|\Omega|$，忽略归约和索引处理的常数项，有效浮点运算量约为$2ED$。输出按采样位置在CSR中的编号保存，不物化完整的$M\times N$稠密乘积，也不对未采样位置执行乘加。图\ref{fig:sddmm-definition}给出了这一计算关系，其中完整乘积$A B$仅用于说明数学语义，实际内核直接生成稀疏结果$S$。
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=0.96\linewidth]{image/chapter4/sddmm_definition.pdf}
+  \caption{SDDMM采样点积的计算过程}
+  \label{fig:sddmm-definition}
+\end{figure}
+
+SME的外积指令一次更新二维ZA区域。当采样位置在局部结果块内较为稠密时，可以计算完整外积后提取有效结果；但对一般稀疏结构，这种做法会同时生成大量未采样位置，额外计算量随块占用率降低而迅速增加。本章不依赖局部块稠密假设，而是对每个采样位置$(i,j)$独立计算点积，通过SME多向量逐元素乘加并行推进多个真实点积。这样既保留了采样语义，也能利用ZA保存多条点积的分段部分和。
+
+\subsection{数据布局与总体执行流程}
+
+为了连续加载每个采样位置对应的两个输入向量，本文将右矩阵保存为
+\begin{equation}
+ B_T=B^{\mathsf T}\in\mathbb{R}^{N\times D}.
+\end{equation}
+采样位置$(i,j)$对应的两个输入分别为$A[i,:]$和$B_T[j,:]$。实现中沿用注意力计算常用的$Q$和$K$命名，但算法本身不限定于注意力：$Q$对应$A$的源行，$K$对应$B_T$的目标行。若调用者提供行主序$B[D,N]$，则需要先转置或打包；这一准备过程属于端到端调用成本，不能并入内核加速结果而忽略。
+
+采样结构采用CSR表示。第$i$行的采样位置数记为$d_i$。若仅在行内组批，则完整四路任务数和剩余位置数分别为
+\begin{equation}
+ g_i=\left\lfloor\frac{d_i}{4}\right\rfloor,\qquad
+ t_i=d_i\bmod4.
+ \label{eq:sddmm-row-groups}
+\end{equation}
+预处理先在局部行窗口中构造公共列复用任务，再将剩余采样位置划分为行内四路任务、跨行尾部任务和不足四个位置的剩余任务。每个任务保存采样位置在原CSR中的编号，因此可以调整计算次序而不改变输出语义。该计划只依赖稀疏结构：当$A$和$B_T$的数值更新而$P$保持不变时，任务计划可以重复使用；当采样结构变化时，需要重新构造公共列集合、任务列表和并行行块。
+
+本章实现统一采用FP64输入、累加和输出。NEON、Streaming SVE和SME路径均使用相同的数据布局与数值精度，正确性参考同样按照FP64计算语义构造。统一精度使本章结果可以与第\ref{chap:chapter3}章的SpMM实现采用一致的实验口径，也避免在后续算子衔接中引入额外的精度转换。运行时根据特征维度和任务计划选择内核，完整四路任务进入ZA分组流水，最后不足四个的采样位置由Streaming SVE处理。多线程执行继续以完整行块为互斥任务单位，保证不同线程不会写入同一采样位置。
+
+图\ref{fig:sddmm-overview}概括了稀疏结构分析、数据复用策略、完整行任务划分与动态调度，以及SME2内核中的多向量乘加、尾部组批和任务组流水执行。
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=0.98\linewidth]{image/chapter4/sddmm_overview.pdf}
+  \caption{SDDMM总体执行流程与SME2内核优化概览}
+  \label{fig:sddmm-overview}
+\end{figure}
+
+\section{基于多向量乘加的批量点积内核}
+
+本节具体采用Arm SME2提供的多向量逐元素乘加接口，并结合ZA累加状态组织多个采样位置对应点积的分段部分和。SME是体系结构层面的统称，SME2则提供本节所需的多向量乘加扩展；后文在讨论具体指令和寄存器约束时使用SME2这一名称。
+
+\subsection{四路采样点积与ZA累加映射}
+
+设Streaming向量包含$L$个FP64元素，同一源行的四个采样位置为$(i,j_0),\ldots,(i,j_3)$。每组点积从零开始累加：处理首个特征块前，内核将该组使用的四个ZA累加向量置零；处理后续特征块时保留已有部分和。第$u$个特征块加载一次左向量$A[i,uL:uL+L)$和四个右向量$B_T[j_b,uL:uL+L)$，并将四个点积的部分和分别累加到对应的ZA位置。对$b\in\{0,1,2,3\}$和$0\leq\ell<L$，更新关系为
+\begin{equation}
+ Z_b[\ell]\leftarrow Z_b[\ell]
+ +A[i,uL+\ell]B_T[j_b,uL+\ell].
+ \label{eq:sddmm-four-vector}
+\end{equation}
+四个$Z_b$分别对应四个采样位置，向量lane对应特征维度中的不同位置。它们保存的是分lane部分和，而不是四个已经完成归约的标量结果。
+
+实现使用ACLE提供的Streaming模式和ZA状态约定\cite{armacle2026}。共享左操作数时，\texttt{svmla\_single\_za64\_f64\_vg1x4}将同一个左向量分别与四个右向量逐元素相乘，并累加到四个独立ZA向量位置。图\ref{fig:sddmm-four-edge-mapping}展示了输入加载、ZA累加和归约写回之间的对应关系。
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=0.97\linewidth]{image/chapter4/sddmm_four_edge_mapping.pdf}
+  \caption{四路采样点积与ZA累加位置的映射}
+  \label{fig:sddmm-four-edge-mapping}
+\end{figure}
+
+\subsection{同行左操作数共享与特征分块}
+
+若四个采样位置属于同一行，它们共享$A[i,:]$。在每个特征块内，左向量只需显式加载一次，四个右向量分别加载后参与多向量乘加，有效减少了重复的左操作数加载。
+
+特征循环以运行时向量长度$L$为步长。当$D>L$时，同一组四路点积经过多个特征块逐步累加；ZA初始化和最终归约只在任务边界发生，因此$D$增大时固定开销能够由更多乘加工作摊销。当$D$不是$L$的整数倍时，最后一个特征块使用谓词屏蔽越界lane，不要求调用者对输入补零。
+
+NEON和Streaming SVE基线采用相同的数据布局，并使用多累加链及同行输入共享。由此，后续对比衡量的是SME2多向量接口与ZA任务组织在优化向量基线之上的增量，而不是与逐位置标量实现之间的差异。
+
+\subsection{结果归约与边界处理}
+
+所有特征块处理完成后，第$b$个采样位置的标量输出为
+\begin{equation}
+ s_{i,j_b}=\sum_{\ell=0}^{L-1}Z_b[\ell].
+ \label{eq:sddmm-horizontal-reduce}
+\end{equation}
+内核从ZA读出四个累加向量，分别执行横向归约，再按照各自在CSR中的编号写回。不同采样位置的累加向量在归约前必须保持独立，否则会混淆输出位置。
+
+采样位置无法凑满四个与特征维度无法整除向量长度是两类边界情况。前者由任务计划处理，后者由谓词加载处理。行内组批后不足四个的位置进入跨行列表，列表末尾不足四个的位置由Streaming SVE分别计算。该兜底路径不需要填充无效采样位置，也不需要在SME内核内部额外切换执行模式。
+
+\section{稀疏采样任务重组与数据复用}
+
+\subsection{跨行尾部组批}
+
+仅在行内构造四路任务时，每行最多剩余三个采样位置。令
+\begin{equation}
+ T=\sum_{i=0}^{M-1}t_i
+\end{equation}
+表示各行剩余采样位置的总数。若分别计算这$T$个位置的点积，大量短行会使SME2四向量路径的覆盖率下降。本文按照CSR遍历顺序收集各行剩余位置，每四个组成一个跨行任务，最终有$T\bmod4$个位置未能组批。计入已有的行内四路任务后，进入四路路径的采样位置占比为
+\begin{equation}
+ \rho=1-\frac{T\bmod4}{E},\qquad E>0.
+ \label{eq:sddmm-batch-coverage}
+\end{equation}
+$\rho$只描述任务覆盖率，不直接代表性能收益。同行任务只加载一个左向量，而跨行尾部任务通常需要加载四个不同左向量，两类任务的输入成本不同。
+
+图\ref{fig:sddmm-tail-batching}给出了跨行组批过程。三行剩余的八个采样位置按照原CSR顺序组成两个四路任务，每个位置仍保留其源行、目标列和输出编号。组批不要求不同行具有公共目标列，也不引入额外的采样位置。
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=0.96\linewidth]{image/chapter4/sddmm_tail_batching.pdf}
+  \caption{行尾剩余采样位置的跨行组批}
+  \label{fig:sddmm-tail-batching}
+\end{figure}
+
+设一个跨行任务包含$(i_b,j_b)$，$b=0,1,2,3$，其更新关系为
+\begin{equation}
+ Z_b[\ell]\leftarrow Z_b[\ell]
+ +A[i_b,uL+\ell]B_T[j_b,uL+\ell].
+ \label{eq:sddmm-cross-row-four-vector}
+\end{equation}
+实现分别加载四个左向量和四个右向量，使用\texttt{svmla\_za64\_f64\_vg1x4}完成四路乘加。归约后根据任务记录的CSR编号散写回原CSR输出位置，因而跨行组批只改变执行顺序，不改变结果布局。
+
+尾部组批还减少了特征循环中的显式乘加指令。记$G=\sum_i\lfloor d_i/4\rfloor$为行内四路任务数，$T=\sum_i(d_i\bmod4)$为行尾剩余采样位置总数。对每个向量长度的特征块，未组批路径需要为每个同行任务发射一条SME2多向量FMLA，并为每个剩余位置发射一条SVE FMLA，因此显式乘加指令数为
+\begin{equation}
+ I_{\mathrm{direct}}=G+T.
+\end{equation}
+组批后，每四个剩余位置由一条\texttt{svmla\_za64\_f64\_vg1x4}共同更新四个ZA累加向量，最后不足四个的位置仍分别计算，对应
+\begin{equation}
+ I_{\mathrm{batch}}=G+\left\lfloor\frac{T}{4}\right\rfloor+(T\bmod4).
+ \label{eq:sddmm-tail-fmla-count}
+\end{equation}
+与同行四路任务共享单个左向量不同，跨行尾部任务仍需加载四个独立左向量和四个右向量，因此跨行组批主要减少显式FMLA指令数与循环控制开销，最终加速幅度还受访存加载吞吐约束。
+
+\subsection{基于公共列集合的跨行右操作数复用}
+
+跨行尾部组批提高了四路接口的覆盖率，但独立任务仍需要分别加载左右操作数。进一步观察采样结构可知，局部范围内的多个源行可能连接相同目标列。若$r$个源行$i_0,\ldots,i_{r-1}$共同连接列集合
+\begin{equation}
+ C=\{j_0,j_1,j_2,j_3\},
+\end{equation}
+则$r$个普通同行任务可以合并为一个公共列复用任务。对$q\in\{0,\ldots,r-1\}$和$b\in\{0,1,2,3\}$，计算为
+\begin{equation}
+ Z_{q,b}[\ell]\leftarrow Z_{q,b}[\ell]
+ +A[i_q,uL+\ell]B_T[j_b,uL+\ell].
+ \label{eq:sddmm-shared-k-tuple}
+\end{equation}
+每个源行使用独立ZA累加组，但四个右向量在同一特征块内只加载一次，并依次与$r$个左向量组合。若分别执行$r$个普通任务，显式输入向量加载数为$rQ+4rK$；合并后降至$rQ+4K$，显著减轻了缓存向Z寄存器的右操作数加载压力。
+
+图\ref{fig:sddmm-shared-columns}展示了公共列任务的构造。预处理从若干源行中提取公共目标列集合$C$，形成源行组$A_{\mathrm{group}}$和共享右操作数块$B_C$。图中$B[:,j]$与实现中的$B_T[j,:]$表示相同的右操作数特征向量，只是采用了不同的逻辑视角。
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=0.97\linewidth]{image/chapter4/sddmm_shared_columns.pdf}
+  \caption{基于公共列集合的跨行右操作数复用}
+  \label{fig:sddmm-shared-columns}
+\end{figure}
+
+共享源行数量$r$并非算法固定常数。增加$r$能够提高右操作数复用程度，同时会占用更多ZA累加位置，并增加左向量加载、结果读出和归约工作。因此实现根据可用ZA布局和任务调度开销限制候选宽度，具体取值作为平台相关参数选择。此外，跨行右操作数复用在实际内核中存在两种粒度：一是上述面向完整同行四路任务的四列公共块复用（其结构覆盖特征在第\ref{sec:sddmm-shared-b-coverage}节单独量化），二是面向跨行尾部同列聚合的单列复用——后者匹配门槛低、构造轻量，便于在单线程累计消融（图\ref{fig:sddmm-m5-cumulative-ablation}）中稳定转化为额外加速。
+
+\subsection{局部窗口内的任务构造与回退路径}
+
+在全矩阵范围搜索公共列可能获得更高覆盖率，但会扩大源行跨度、增加计划构造成本，并削弱$A$行访问的局部性。本文将连续源行划分为大小为$W$的局部窗口，只在窗口内搜索公共列集合。预处理按照确定性顺序选择互不重叠的共享任务，每个采样位置最多归入一个共享任务，保证相同CSR结构生成相同计划。
+
+每个窗口先保留已经选中的公共列复用任务，再将剩余采样位置按行每四个编为一组。各行剩下的位置跨行组批，最终不足四个的位置由向量兜底路径处理。公共列复用和尾部组批是并列的任务分支，而不是对全矩阵连续执行的两个阶段。
+
+不同任务占用的ZA累加组数量不同。若在特征循环中动态判断任务宽度，会增加分派和地址计算开销。实现为常见的全共享、共享与普通任务混合、全普通等布局提供固定内核，任务类型和ZA位置在计划构造阶段确定，窗口末尾的不完整组合才进入小规模回退路径。每个任务始终保留采样位置在原CSR中的编号，独立SDDMM接口可直接散写回原顺序；若后续Softmax和SpMM共同采用重排后的边顺序，也可以保存统一置换并沿计算链复用。
+
+\section{基于ZA分组累加的软件流水优化}
+
+\subsection{不同任务类型的累加布局}
+
+普通同行任务、跨行尾部任务和公共列复用任务具有不同输入形式，但都可以表示为若干个独立的四向量ZA累加组。普通同行任务和跨行尾部任务各占用一个累加组；包含$r$个源行的公共列任务占用$r$个累加组。不同组使用互不重叠的ZA位置，因此可以在一个批次中同时保留多组未归约结果。
+
+在逐组实现中，程序先完成一组的乘加、ZA读出、横向归约和写回，再处理下一组。为调整组间的指令顺序，内核将输入加载与ZA乘加置于\texttt{accumulate}阶段，将读出结果的横向归约与写回置于\texttt{finish}阶段。两个阶段可以跨组交错，每个点积内部的累加顺序保持不变。
+
+\subsection{组间乘加与归约写回的交错调度}
+
+同一批次中的各组使用互不重叠的ZA位置，因此在批次开始时一次清零即可。组间调度改变的是归约写回的时机：第$g$组完成全部特征块的乘加后，先将其部分和从ZA读入Z寄存器。第$g+1$组的乘加不依赖这份部分和，因此程序先安排下一组的乘加，再对保存在Z寄存器中的第$g$组结果执行归约并写回。批次内最后一组的结果在批次结束时归约写回。
+
+图\ref{fig:sddmm-pipeline}以四个独立任务组示意Load、FMLA和Reduce的流水关系。软件调度通过延后归约并保留多组独立ZA状态，使无数据依赖的加载、矩阵乘加与向量归约阶段在乱序执行核心上获得充分的指令重叠窗口。
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=0.98\linewidth]{image/chapter4/sddmm_pipeline.pdf}
+  \caption{多组ZA累加任务的软件流水组织}
+  \label{fig:sddmm-pipeline}
+\end{figure}
+
+\subsection{固定布局内核与流水深度选择}
+
+记$A_g$为第$g$组的全部特征乘加，$R_g$为ZA结果读出，$F_g$为向量归约和写回。当流水深度$G=4$时，一种实现顺序为
+\begin{equation}
+ A_0,R_0\ \rightarrow\ A_1,F_0,R_1\ \rightarrow\
+ A_2,F_1,R_2\ \rightarrow\ A_3,F_2,R_3\ \rightarrow\ F_3.
+ \label{eq:sddmm-pipeline}
+\end{equation}
+这里的$G$表示一个批次中驻留的独立ZA累加组数，不表示线程数量。增大$G$可以同时保留更多任务的部分和，但也会占用更多ZA位置，并增加末批处理的开销。本文在M5上采用$G=4$；该取值是平台实现参数，不是算法要求。
+
+固定布局内核预先确定每个任务使用的ZA位置以及归约写回顺序，避免在特征循环中解释可变宽任务。同行任务、跨行尾部任务和公共列任务均使用同一分组思想，仅输入加载方式和占用组数不同。该设计使公共列复用能够与普通任务连续执行，同时把任务选择成本留在预处理阶段。为明确任务计划与软件流水的衔接过程，算法\ref{alg:sddmm-pipeline}给出了参数化流水深度$G$下的SDDMM批量点积执行流程。
+
+\begin{algorithm}[htbp]
+  \caption{基于多组ZA软件流水的SDDMM批量点积计算流程}
+  \label{alg:sddmm-pipeline}
+  \KwIn{离线任务计划$\mathcal{T}$（含四路任务组与尾部余数列表）、行主序稠密矩阵$A$与$B_T$、特征维度$D$、流水深度$G$}
+  \KwOut{按原CSR顺序保存的采样点积数组$S$}
+  在执行外层进入Streaming模式并建立ZA作用域\;
+  按计划将四路ZA累加组划分为每批至多$G$个互不重叠组的执行批次\;
+  \ForEach{包含$m$个累加组的批次（$1\leq m\leq G$）}{
+    一次清零本批次分配的全部ZA累加向量\;
+    \For{$g=0$ \KwTo $m-1$}{
+      \For{特征块$u=0$ \KwTo $\lceil D/L\rceil-1$（末块使用谓词控制边界）}{
+        按任务类型加载$A$与$B_T$的当前特征向量片段（同行共享左操作数或公共列共享右操作数）\;
+        向第$g$组对应的4条ZA向量执行SME2多向量乘加（$A_g$）\;
+      }
+      \If{$g>0$}{
+        对暂存于Z寄存器的第$g-1$组部分和执行横向归约并写回$S$（$F_{g-1}$）\;
+      }
+      将第$g$组的累加结果从ZA读入Z寄存器（$R_g$）\;
+    }
+    对本批次末组第$m-1$组执行横向归约并写回$S$（$F_{m-1}$）\;
+  }
+  \ForEach{未能凑满四路的尾部余数位置$(i,j)$}{
+    使用Streaming SVE路径计算点积并写回$S$\;
+  }
+  退出Streaming模式与ZA作用域\;
+\end{algorithm}
+
+\section{单线程性能评估与分析}
+
+\subsection{实验环境、数据集与比较基线}
+
+本章多向量点积内核依赖Arm SME2指令扩展（第\ref{chap:chapter2}章表\ref{tab:exp-platforms}）；由于第\ref{chap:chapter3}章使用的LX2平台当前仅支持独立SVE与第一代SME、暂不支持SME2，本章及后续SDDMM相关实验在支持SME2的Apple M5与Apple M4平台上开展（主体单线程评估与消融以M5为主，跨代对照同时报告M4与M5结果）。同时，Apple M4与M5仅在Streaming模式下提供SVE支持，因此本节中的SVE对照基线及尾部兜底路径均对应Streaming SVE实现。
+
+本章从SuiteSparse Matrix Collection中选取100个通用稀疏矩阵\cite{kolodziej2019suitesparse}作为单线程性能比较、内核消融与稀疏结构分析的通用测试集。
+
+表\ref{tab:sddmm-dataset-summary}汇总了通用稀疏矩阵测试集的结构特征。平均行度为采样位置总数$E$与行数$M$之比；尾部比例为$\sum_i(d_i\bmod4)/E$，其中$d_i$是第$i$行的采样位置数；右操作数共享覆盖率表示进入相应共享任务的采样位置占比。
+
+\input{tables/chapter4/dataset_summary_100.tex}
+
+除通用稀疏矩阵外，表\ref{tab:sddmm-graph-datasets}还列出了12个具有代表性的真实图数据集，涵盖道路网络、网页链接、蛋白质相互作用和社交网络等应用。各图的平均每行采样位置数介于2.07与598.00之间。第\ref{chap:chapter5}章的线程扩展与负载均衡实验选取其中的ddi、ppi、FY-RSR和rCA，以图的邻接结构作为SDDMM的采样矩阵$P$，每个非零位置对应一个长度为$D$的点积。
+
+\input{tables/chapter4/graph_datasets.tex}
+
+\subsection{整体性能与基础优化消融}
+
+图\ref{fig:sddmm-single-thread}比较了M5平台上ArmPL、NEON、Streaming SVE与本文实现的单线程FP64执行性能。各组均以相同特征维度下的NEON执行时间为基准，纵轴为加速比，数值越高表示执行越快。计时不含可复用的稀疏结构预处理。
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=0.96\linewidth]{image/chapter4/sddmm_m5_fp64_performance.pdf}
+  \caption{SDDMM单线程整体性能对比}
+  \label{fig:sddmm-single-thread}
+\end{figure}
+
+为观察不同图结构上的性能差异，图\ref{fig:sddmm-graph12-overall}固定$D=128$，逐一比较上述12个图数据集的归档输入。此实验使用未复制扩展的输入：YH、OH、Yt、rCA和rPA采用$1/64$规模子图，DD、WB、FY-RSR、reddit和protein采用$1/16$规模子图，ppi和ddi沿用归档结构；因此，实际测试规模不等同于表\ref{tab:sddmm-graph-datasets}所列完整图规模。ddi使用归档边表，不额外补充反向关系或自环。
+
+实验在M5平台上使用FP64精度和单线程执行。各柱表示相对NEON的执行加速比，图中Geomean为12个输入加速比的等权几何平均。各方法采用15轮交替配对计时并取比值的中位数；ArmPL和Streaming SVE的补测固定使用本文实现对照实验中选定的同一NEON变体。计时排除可复用预处理、内存分配和输出顺序恢复，ArmPL仅统计执行阶段。本文实现在这批输入上的几何平均加速比为$1.95\times$，其中ddi、reddit和protein分别达到$3.25\times$、$2.81\times$和$2.81\times$，表明不同采样结构上的收益存在差异。
+
+% 数据来源：SDDMM-graph12-lab/figures/subgraph_speedup_20261203/overall_data.csv；未扩展输入。
+% 图件来源：桌面SDDMM_12个矩阵总体性能_D128_可编辑.pptx，调浅配色后导出为300 dpi图像。
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=\linewidth]{image/chapter4/sddmm_graph12_d128_overall.pdf}
+  \caption{不同图数据集上的SDDMM性能对比}
+  \label{fig:sddmm-graph12-overall}
+\end{figure}
+
+图\ref{fig:sddmm-m5-cumulative-ablation}给出了$D=32$至$512$维度范围下的累计消融结果。Base表示NEON基线；SME kernel表示四路点积基础内核，后续三组依次加入跨行尾部组批、同列尾部位置的右操作数复用（图中标记为Shared-B）和软件流水。此处复用的是单个目标列，与第\ref{sec:sddmm-shared-b-coverage}节统计的两行共享四列任务不同。所有柱子均相对NEON归一化，而非相对前一阶段归一化。以$D=256$为例，基础内核的几何平均加速比为1.97，叠加上述优化后依次达到2.39、2.52和2.71。
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=0.96\linewidth]{image/chapter4/sddmm_m5_ablation_recolored.pdf}
+  \caption{SDDMM累计优化消融}
+  \label{fig:sddmm-m5-cumulative-ablation}
+\end{figure}
+
+表\ref{tab:sddmm-speedup-dist-d256}分别报告M4和M5平台上相对于本机三种单线程基线的加速比分布，实验采用FP64精度，固定$D=256$。两组测试使用同一批矩阵。对每个矩阵，将基线执行时间除以本文实现的执行时间，取15次配对测量所得比值的中位数作为加速比$s$。各区间的百分比表示落入该区间的矩阵占比。计时不含可复用的稀疏结构预处理。
+
+\begin{table}[htb]
+  \centering
+  \caption{SDDMM相对各基线的加速比分布}
+  \label{tab:sddmm-speedup-dist-d256}
+  \begin{tabular*}{0.90\linewidth}{@{\extracolsep{\fill}}llrrr@{}}
+    \toprule
+    平台 & 加速比区间 & ArmPL & NEON & Streaming SVE \\
+    \midrule
+    M4 & $s < 1$       & 0.0\%   & 3.2\%  & 0.0\% \\
+       & $1 \le s < 2$ & 0.0\%   & 6.5\%  & 12.9\% \\
+       & $2 \le s < 4$ & 0.0\%   & 90.3\% & 9.7\% \\
+       & $4 \le s < 8$ & 0.0\%   & 0.0\%  & 77.4\% \\
+       & $s \ge 8$     & 100.0\% & 0.0\%  & 0.0\% \\
+    \cmidrule(l){2-5}
+       & 几何平均加速比 & $17.80\times$ & $2.81\times$ & $4.11\times$ \\
+    \midrule
+    M5 & $s < 1$       & 0.0\%   & 3.2\%  & 0.0\% \\
+       & $1 \le s < 2$ & 0.0\%   & 6.5\%  & 6.5\% \\
+       & $2 \le s < 4$ & 0.0\%   & 90.3\% & 16.1\% \\
+       & $4 \le s < 8$ & 0.0\%   & 0.0\%  & 77.4\% \\
+       & $s \ge 8$     & 100.0\% & 0.0\%  & 0.0\% \\
+    \cmidrule(l){2-5}
+       & 几何平均加速比 & $18.28\times$ & $2.75\times$ & $3.75\times$ \\
+    \bottomrule
+  \end{tabular*}
+\end{table}
+
+
+\subsection{跨行尾部组批前后的四路点积覆盖率}
+\label{sec:sddmm-tail-coverage}
+
+四路点积覆盖率指由四路内核计算的采样位置数占全部采样位置数的比例。仅在行内组批时，每行最多有三个位置无法成组。跨行组批将各行剩余位置汇集起来，每四个位置组成一个新任务，无需它们具有相同的目标列。
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=0.82\linewidth]{image/chapter4/sddmm_tail_batch_composition.pdf}
+  \caption{尾部组批前后的采样位置构成}
+  \label{fig:sddmm-tail-coverage}
+\end{figure}
+
+图\ref{fig:sddmm-tail-coverage}中，蓝色部分为原本可以在行内成组的位置，组批前后不变；橙色部分为通过跨行组批新增的四路点积，柱外灰块标记未成组部分。对通用测试矩阵逐个计算覆盖率并取算术平均，四路点积覆盖率由组批前的71.26\%提高到组批后的99.99\%。剩余位置仍由向量路径计算，覆盖率的提高不改变需要计算的点积总数。
+
+\subsection{跨行共享$B$列块的采样位置覆盖率}
+\label{sec:sddmm-shared-b-coverage}
+
+本节统计每100个矩阵中约有多少个能形成共享$B$列块任务，以及这类任务覆盖了多少采样位置。预处理以至多512个连续行为一个窗口，在行内组批前寻找两行共同采样的四列。每选出一组，就将对应的八个采样位置归入同一共享任务，不再重复选取。若矩阵$P$包含$E$个采样位置，共选出$H$个共享任务，则采样位置覆盖率为$8H/E$。这一指标只依赖采样结构，与特征维度$D$无关。
+
+% 数据来源：SDDMM-followup-lab/results/shared_b_block_plan98_W512/counts.csv
+\begin{table}[htb]
+  \centering
+  \caption{跨行共享$B$列块的矩阵数与采样位置覆盖率}
+  \label{tab:sddmm-shared-b-coverage}
+  \begin{tabular*}{0.85\linewidth}{@{\extracolsep{\fill}}lr@{}}
+    \toprule
+    统计指标 & 结果 \\
+    \midrule
+    每100个矩阵中形成共享任务的矩阵数 & 84个 \\
+    采样位置覆盖率（算术平均） & 34.51\% \\
+    采样位置覆盖率（中位数） & 33.07\% \\
+    \bottomrule
+  \end{tabular*}
+  \par\smallskip
+\end{table}
+
+如表\ref{tab:sddmm-shared-b-coverage}所示，84\%的测试矩阵形成了共享任务，平均每个矩阵有34.51\%的采样位置可复用同一组$B$列（中位数33.07\%），其余位置由普通行内任务、跨行尾部组批或向量兜底路径完成，表明局部窗口内的跨行右操作数复用具有较广泛的适用基础。
+
+\subsection{软件流水调度的执行效率}
+\label{sec:sddmm-pipeline-efficiency}
+
+为分析图\ref{fig:sddmm-m5-cumulative-ablation}中软件流水调度的收益，本节在Apple M5上固定使用单线程、FP64精度和特征维度$D=128$，比较两种调度方式。两者执行相同的采样点积任务：逐组收尾版本在每组乘加结束后立即归约写回；完整流水版本使用独立的ZA位置保留多组部分和，在批次开始时统一清零，并将前一组的归约写回与后一组的乘加交错安排。
+
+实验通过硬件计数器读取执行线程的周期数和退休指令数。每条指令的平均周期数（CPI）为周期数与退休指令数之比；单点积周期数为周期数与实际完成的采样点积数之比，反映批量执行时每个点积的平均开销。在通用测试矩阵代表性子集上分别进行两轮测量，每轮采集21对计数窗口，交替安排两个版本的执行顺序。测量不含稀疏结构预处理，并扣除计数开销。对每个矩阵、每个版本的42个观测值取中位数，再对所测矩阵等权取算术平均。
+
+% 数据来源：SDDMM-fp64-lab/results/m5_cpi31_d128_20261201/REPORT.md
+\begin{table}[htb]
+  \centering
+  \caption{软件流水调度的执行效率}
+  \label{tab:sddmm-pipeline-efficiency}
+  \begin{tabular*}{0.85\linewidth}{@{\extracolsep{\fill}}lrrr@{}}
+    \toprule
+    指标 & 逐组收尾 & 完整流水 & 降幅 \\
+    \midrule
+    CPI          & 0.3657 & 0.3244 & 11.28\% \\
+    单点积周期数 & 19.47  & 17.50  & 10.10\% \\
+    \bottomrule
+  \end{tabular*}
+\end{table}
+
+如表\ref{tab:sddmm-pipeline-efficiency}所示，采用完整软件流水后，所测矩阵的平均CPI降低了$11.28\%$，平均每完成一个采样点积所需的周期数由$19.47$降至$17.50$（降幅$10.10\%$），且两项指标在全部实测矩阵上均稳定改善，验证了多组ZA交错调度对提升指令级并行效率的实际效果。
+
+\subsection{数据布局、预处理开销与适用范围}
+\label{sec:sddmm-preprocess-eval}
+
+本章内核要求左矩阵$A\in\mathbb{R}^{M\times D}$与右矩阵$B_T=B^\top\in\mathbb{R}^{N\times D}$均按行主序连续存储，从而使每个采样位置对应的两个长度为$D$的特征向量均可按连续地址直接加载。当上游应用本身按行主序组织查询与键矩阵（如第\ref{chap:chapter6}章的稀疏注意力场景）时，调用内核无需额外转置；若外部调用方以列向量方式提供$B\in\mathbb{R}^{D\times N}$，则需在执行前完成转置或布局打包，并将该成本计入端到端开销。
+
+与第\ref{sec:spmm-preprocess-eval}节中的OP-MCF格式转换类似，SDDMM的任务计划构建（含行内四路编组、跨行尾部组批与右操作数共享组织）仅依赖稀疏采样结构$P$，与稠密输入数值无关。设单次任务计划构建耗时为$T_{\mathrm{prep}}$，NEON基线与本文方案单次执行耗时分别为$T_{\mathrm{neon}}$与$T_{\mathrm{ours}}$，则重复复用$R$次时的含预处理摊销加速比为$R T_{\mathrm{neon}}/(T_{\mathrm{prep}}+R T_{\mathrm{ours}})$，盈亏平衡复用次数为$R_{\mathrm{be}}=T_{\mathrm{prep}}/(T_{\mathrm{neon}}-T_{\mathrm{ours}})$。表\ref{tab:sddmm-amortization}汇总了Apple M5单线程FP64下不同特征维度$D$的预处理摊销结果（在相同行主序$A$、$B_T$布局下统计）。
+
+% 数据来源：SDDMM-fp64-lab/results/m5_d32_20261127 & m5_q31_integrated_20261127
+\begin{table}[htb]
+  \centering
+  \small
+  \caption{M5平台下SDDMM预处理摊销加速比与盈亏平衡复用次数（相对NEON）}
+  \label{tab:sddmm-amortization}
+  \begin{tabular*}{0.92\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+    \toprule
+    特征维度$D$ & 盈亏平衡次数（中位数） & 仅调用1次 & 复用10次 & 复用100次 \\
+    \midrule
+    32  & 23.3 & $0.08\times$ & $0.59\times$ & $1.66\times$ \\
+    64  & 9.6  & $0.15\times$ & $1.01\times$ & $2.43\times$ \\
+    128 & 5.2  & $0.29\times$ & $1.46\times$ & $2.56\times$ \\
+    256 & 2.7  & $0.53\times$ & $1.85\times$ & $2.53\times$ \\
+    512 & 1.4  & $0.84\times$ & $2.06\times$ & $2.43\times$ \\
+    \bottomrule
+  \end{tabular*}
+\end{table}
+
+从表\ref{tab:sddmm-amortization}可以看出清晰的适用边界：第一，在仅执行一次的动态稀疏场景（$R=1$）下，任务计划构建开销超过单次内核节省时间，含预处理的整体执行慢于直接遍历CSR的NEON实现，因此本文方法不适用于采样结构每轮都变化的一次性计算；第二，由于预处理开销仅由采样结构决定而与特征维度$D$无关，随着$D$增大，单次点积计算量线性增长，盈亏平衡复用次数由$D=32$时的23.3次迅速降至$D=64$时的9.6次、$D=128$时的5.2次及$D=512$时的1.4次；第三，在固定图多轮推理、多层多头稀疏注意力等需要反复复用同一稀疏结构的典型场景中（例如12层、12头的Longformer单次前向即复用同一结构144次），复用10次至100次即可充分摊销预处理成本，使端到端收益逼近纯内核稳态加速比（$D=64\sim512$复用100次达$2.43\times$至$2.56\times$）。
+
+在数值精度可迁移性方面，本章SDDMM优化设计并不局限于FP64。由于行内四路编组、跨行尾部组批及局部窗口公共列复用计划完全由稀疏采样结构$P$决定，从FP64迁移至FP32时无需改动离线规划逻辑；在SME2微内核层面，只需将512位向量的单次特征步长$L$由8扩展为16，并将加载与多向量乘加接口从64位（\texttt{za64\_f64}）切换为32位（\texttt{za32\_f32}），即可直接复用相同的ZA一维向量视图、\texttt{VGx4}四路乘加组织与多组ZA软件流水调度（流水深度$G$按目标硬件参数配置）。第\ref{chap:chapter6}章在完整稀疏注意力模型中同步验证了FP32路径的正确性与加速收益。
+
+\section{本章小结}
+
+本章面向输出稀疏的采样点积，设计了基于SME多向量乘加的SDDMM执行方法。基础内核将四个采样位置映射为独立ZA累加向量，通过同行左操作数共享减少加载；跨行尾部组批提高多向量路径覆盖率，公共列复用任务进一步让多个源行共享右操作数。
+
+不同任务采用固定累加布局，将后一组的乘加与前一组的归约写回交错安排。单线程性能比较、逐步消融及结构覆盖率分析用于检验这些优化的作用。任务计划依赖采样结构，可在稠密输入更新后继续复用；其完整行块划分与多线程执行在下一章统一讨论。

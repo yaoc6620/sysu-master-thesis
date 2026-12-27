@@ -1,0 +1,21 @@
+% 原第三章GCN/GIN应用结果备份；2026-12-13按用户要求从论文中移除，不参与编译。
+% 第六章图注意力与Longformer的应用实验仍按要求暂不填写。
+\subsection{图神经网络端到端应用分析}
+
+应用实验将ASM-SpMM通过PyTorch CPU Extension接入GCN与GIN，在M4上比较PyG、DGL和采用ASM-SpMM的实现。GCN的图卷积计算可参考相关综述\cite{zhang2019gcnreview}，本节沿用ASM-SpMM的表达，将图卷积层写为
+\begin{equation}
+ H^{(l+1)}=\sigma\bigl((AH^{(l)})W^{(l)}+b^{(l)}\bigr),
+ \label{eq:spmm-gcn}
+\end{equation}
+其中$AH^{(l)}$对应SpMM。图\ref{fig:spmm-gnn-results}采用堆叠柱状图展示各实现的推理耗时，单位为毫秒（ms）。图例中的Other表示SpMM之外的操作，每个实现的Other耗时与SpMM耗时之和构成总推理时间。
+
+\begin{figure}[htbp]
+ \centering
+ \includegraphics[width=\textwidth]{image/chapter3/spmm_gnn.pdf}
+ \caption{M4平台上GCN与GIN的端到端推理时间}
+ \label{fig:spmm-gnn-results}
+\end{figure}
+
+按照图中的分项时间，GCN在ddi上的总时间由PyG的349~ms、DGL的245~ms降至ASM实现的115~ms，分别对应$3.03\times$和$2.13\times$的端到端加速。FY-RSR上的总时间由258~ms、224~ms降至158~ms，分别为$1.63\times$和$1.42\times$。相比之下，rCA上的总时间从1915~ms、1964~ms降至1572~ms，收益约为$1.22\times$和$1.25\times$。这些差异说明，算子加速能转化为多少应用收益，取决于SpMM在总运行时间中的比例。
+
+GIN中也能观察到这一规律。ddi上的总时间由PyG的223~ms、DGL的123~ms降至47~ms；rCA上的总时间由760~ms、680~ms降至623~ms。前者的SpMM时间占比较高，替换聚合算子后更容易显著降低总时间；后者仍有较大比例的时间消耗在其他计算中。因此，应用实验验证的是算子优化对完整推理流程的实际贡献，而不是重复报告SpMM内核本身的加速比。

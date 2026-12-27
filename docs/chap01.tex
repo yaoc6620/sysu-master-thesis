@@ -1,0 +1,75 @@
+% !TeX root = ../main.tex
+\chapter{绪论}
+\label{chap:chapter1}
+
+\section{研究背景与意义}
+
+\subsection{稀疏矩阵计算及其应用需求}
+
+稀疏矩阵计算是科学工程计算、图数据分析与现代人工智能系统中的核心基础算子\cite{saad2003iterative,kolodziej2019suitesparse}。在有限元分析、流体力学仿真与电路求解等传统高性能计算任务中，离散化物理网格所生成的系数矩阵通常规模庞大且绝大多数元素为零；而在深度学习领域，伴随模型参数规模与上下文长度的快速增长，稀疏计算同样成为突破计算与存储瓶颈的关键路径。
+
+具体而言，近年来两类主流深度学习模型对稀疏矩阵算子的依赖尤为突出。其一是图神经网络（Graph Neural Networks，GNNs）与图注意力模型\cite{zhang2019gcnreview,velickovic2018gat,shi2021unimp}：社交网络、引文图与蛋白质相互作用图普遍具有稀疏且不规则的邻接关系，节点消息传递中的邻居特征聚合对应稀疏矩阵-稠密矩阵乘法（SpMM），而在邻接边上计算注意力打分的过程则对应采样稠密-稠密矩阵乘法（SDDMM）。其二是面向长文本的稀疏注意力Transformer模型\cite{vaswani2017attention,beltagy2020longformer,zaheer2020bigbird}：标准自注意力机制的时间与空间复杂度随序列长度呈二次方增长，难以直接扩展至数千词元以上的上下文；Longformer、BigBird等模型通过局部滑动窗口或结构化稀疏掩码约束注意力范围，使核心计算自然落入“SDDMM计算采样分数—行Softmax归一化—SpMM加权聚合”的串联链路\cite{gale2020sparsegpu}。因此，提高SpMM与SDDMM的执行效率，并打通二者在完整稀疏注意力链路中的数据衔接，是当前高性能计算与深度学习系统中的关键问题。
+
+\subsection{Arm矩阵扩展下的稀疏计算挑战}
+
+在处理器架构方面，Arm凭借良好的能效表现，已从移动设备扩展至个人工作站、数据中心服务器及高性能计算节点。为应对矩阵运算吞吐需求，Armv9-A体系结构引入了可伸缩矩阵扩展（Scalable Matrix Extension，SME）及其后续版本SME2\cite{armsme2026guide,armacle2026}。与固定128位宽度的NEON及常规可伸缩向量扩展（SVE）\cite{stephens2017sve}不同，SME增加了独立的二维矩阵累加阵列（ZA）、Streaming SVE执行模式和带逐通道谓词的外积累加指令（如\texttt{FMOPA}）；SME2进一步支持面向ZA一维向量视图的多向量乘加指令（如\texttt{FMLA}）。在Apple M4、Apple M5等商用处理器以及专用服务器芯片上，SME/SME2已展现出远高于常规SIMD向量的稠密矩阵吞吐能力\cite{remke2024hellosme}。
+
+但硬件峰值算力并不能自动转化为稀疏计算收益。SME最初面向规整二维稠密矩阵乘设计，而真实稀疏矩阵往往面临非零位置分散、输入稀疏与输出稀疏形态不同、大小核异构与共享SME矩阵单元并存，以及完整模型中跨算子格式转换与中间数组读写开销大等现实约束。若直接沿用常规CSR存储或照搬GPU Tensor Core的固定二维块压缩思路，不仅容易造成矩阵通道大量空置，还可能因预处理、模式切换和额外访存抵消内核收益。如何在不改变计算语义的前提下，针对Arm SME/SME2的指令与存储特征重构稀疏表示、内核调度、多核并行与跨算子衔接，是发挥新一代Arm平台稀疏计算能力的核心课题。
+
+\section{国内外研究现状}
+
+\subsection{SpMM算子优化研究现状}
+
+作为输入稀疏的核心算子，SpMM在CPU与GPU平台上均积累了大量研究成果。在传统通用CPU与Arm多核平台上，早期工作主要依赖科学计算库（如SuiteSparse中的Cholmod\cite{kolodziej2019suitesparse}、ArmPL、Eigen等）与面向向量SIMD的访存优化。针对图神经网络后端需求，FeatGraph\cite{hu2020featgraph}通过协同图遍历与特征维度分块提升了CPU与GPU上的SpMM局部性；面向Arm多核处理器，MP-SpMM\cite{zheng2023mpspmm}结合多级分块、向量化调度与负载均衡策略，在传统无矩阵扩展的Arm众核平台上取得了显著性能提升。
+
+在GPU平台上，围绕通用非规则稀疏矩阵的SpMM优化沿着两条主线演进。第一条主线面向常规SIMD/SIMT计算单元：ASpT\cite{hong2019adaptivetiling}根据列稠密程度将稀疏矩阵自适应划分为稠密与稀疏区域以改善数据复用；Sputnik\cite{gale2020sparsegpu}引入一维分块、反向偏移访存与子线程束归约，专门针对深度学习中中等稀疏度矩阵进行优化；GE-SpMM\cite{huang2020gespmm}利用共享内存缓存稀疏行索引与合并全局访存，显著加速GNN聚合阶段；Jiang等人\cite{jiang2020spmmgpu}与RoDe\cite{pang2024rode}分别从行重排及“规则段与残余段行分解”视角缓解不规则行长带来的负载不均与访存发散。第二条主线面向专用硬件矩阵计算单元（如NVIDIA Tensor Core）：TC-GNN\cite{wang2023tcgnn}提出将稀疏图邻接矩阵按行窗口剔除空列后压缩为适配Tensor Core的二维稠密块；DTC-SpMM\cite{fan2024dtcspmm}与Acc-SpMM\cite{zhao2025accspmm}进一步结合重排序与结构感知压缩提高每个Tensor Core块内的有效非零密度。
+
+针对新兴的Arm SME架构，Remke与Breuer\cite{remke2024hellosme}在Hello SME中探讨了基于SME外积指令生成高性能稠密矩阵乘法内核的方法；随后，ASM-SpMM\cite{jiang2026asmspmm}面向Arm SME提出了利用行谓词实现无冲突列合并的OP-MCF格式、多ZA子块并行外积、矩阵-向量混合微内核以及异构多核动态负载均衡。总体来看，现有面向矩阵硬件单元的SpMM研究仍主要围绕GPU Tensor Core的固定二维块展开，在Arm SME上进一步结合输出稀疏算子并在真实稀疏注意力模型中完成跨算子验证的工作尚不多见。
+
+\subsection{SDDMM算子优化研究现状}
+
+与SpMM相比，输出稀疏的SDDMM仅在采样位置生成标量点积，计算粒度更细、访存局部性更难维持。Nisa等人\cite{nisa2018sddmm}较早分析了机器学习中CSR格式下SDDMM的缓存局部性问题，提出了基于分块与寄存器复用的GPU内核。ASpT\cite{hong2019adaptivetiling}将自适应稀疏分块统一应用于SpMM与SDDMM，通过分离稠密列与稀疏列提高输入复用。Sputnik\cite{gale2020sparsegpu}面向深度神经网络剪枝与稀疏注意力，采用按行长排序的负载均衡与一维分块在GPU上实现通用高吞吐内核。FeatGraph\cite{hu2020featgraph}结合图遍历与特征维并行，为图神经网络框架提供了可定制的SDDMM后端。近期，RoDe\cite{pang2024rode}将稀疏矩阵各行拆分为固定长度的规则段与残余段，配合两级流水与负载均衡，在SuiteSparse通用矩阵和深度学习任务上同时提升了GPU端SpMM与SDDMM性能。
+
+从现有文献可见，高性能SDDMM优化高度集中在GPU与SIMT线程束调度上，而在CPU特别是Arm平台上，主流科学计算库与深度学习框架（如ArmPL、PyTorch稀疏接口）仍多依赖标量循环或常规128位NEON/SVE逐点积实现。另一方面，Arm SME二维外积指令每次更新整块$L\times L$输出，在稀疏采样模式下会引入大量无效计算；而如何利用Arm SME2新提供的多向量逐元素乘加指令与ZA一维累加视图，系统解决行尾碎片、跨行右操作数复用、软件流水以及异构多核调度等问题，目前仍缺少公开的深入研究。
+
+\subsection{稀疏注意力及相关应用研究现状}
+
+自Transformer架构提出以来\cite{vaswani2017attention}，自注意力机制已成为自然语言处理与图表示学习的核心组件，但其对所有位置对执行全量点积的二次复杂度严重限制了大规模图与长文本的处理效率。在图学习领域，图注意力网络（GAT）\cite{velickovic2018gat}与融合消息传递的Graph Transformer（如UniMP\cite{shi2021unimp}）将注意力计算严格约束在图邻接边集合上，借助PyG\cite{fey2019pyg}、DGL\cite{wang2019dgl}等框架与OGB基准\cite{hu2021ogb}广泛应用于大规模节点分类与链接预测。在长文本建模领域，Longformer\cite{beltagy2020longformer}采用局部滑动窗口结合可选全局注意力，BigBird\cite{zaheer2020bigbird}结合随机、滑窗与全局稀疏模式，均将注意力复杂度由二次降至线性，显著扩展了模型可处理的上下文长度。
+
+在系统执行优化方面，FlashAttention\cite{dao2022flashattention}从I/O感知视角出发，通过片上SRAM分块与在线Softmax融合避免了稠密注意力矩阵$N\times N$在显存中的物化，大幅提升了稠密Transformer的端到端速度。然而，在CPU端的稀疏注意力推理中，现有主流框架仍存在明显短板：对于不规则图结构，PyTorch原生稀疏实现需依次调用采样点积、COO格式稀疏Softmax与稀疏矩阵乘，伴随频繁的格式转换与中间权重张量读写；对于Longformer等规则滑窗模型，Hugging Face默认采用基于稠密BLAS的sliding-chunks分块实现，虽在长序列下具备一定稠密计算效率，却难以统一兼容不规则稀疏图，且在短序列边界截断时存在填充冗余。此外，当单个稀疏算子经硬件优化大幅加速后，跨算子的行Softmax归一化、稀疏压缩格式动态权重更新以及非稀疏模型层（线性投影、前馈网络、词表预测头等）对端到端加速比的实际制约规律，同样有待在真实完整模型上进行白盒拆解与定量评估。
+
+\section{研究挑战与问题分析}
+
+结合Arm SME/SME2的体系结构特征与上述研究现状，本文识别出面向Arm SME架构实现高性能稀疏矩阵计算及其应用落地的四项核心挑战：
+
+\begin{enumerate}
+  \item \textbf{输入稀疏与SME二维外积的表示失配问题}：传统固定二维稠密块压缩在高度离散的稀疏矩阵上仍包含大量填充零，直接映射至SME外积指令会严重拉低ZA子块有效利用率；如何充分利用SME逐行谓词特性，在消除列内空行与降低加载带宽的同时保持外积累加的高吞吐，是SpMM优化的首要难点。
+  \item \textbf{输出稀疏与SME矩阵硬件机制的映射难题}：SDDMM仅在稀疏采样位置产生有效输出，难以直接套用二维外积计算。转向SME2多向量乘加后，如何在不依赖局部稠密假设的前提下，解决行尾不足四路造成的路径回退、多源行重复加载同一右操作数以及水平归约延迟导致的流水停顿，是决定SDDMM内核效率的关键。
+  \item \textbf{异构多核与共享SME资源下的并行负载均衡问题}：现代Arm处理器兼具性能核/能效核算力异构与核心簇共享SME单元等约束，叠加稀疏矩阵行度的幂律长尾分布，静态任务划分易产生严重的线程尾部等待，而动态调度又必须兼顾无原子写冲突的输出互斥性、细粒度同步开销与Streaming模式切换代价。
+  \item \textbf{稀疏注意力应用中的跨算子衔接与端到端收益转化问题}：在完整图模型与长文本模型推理中，SDDMM按CSR顺序生成采样分数，SpMM则要求OP-MCF压缩格式输入，二者之间还夹着依赖动态输入的百万级元素行Softmax；若每轮重复重构压缩格式或落地完整的中间权重数组，算子级加速将被格式转换与访存搬运严重稀释。
+\end{enumerate}
+
+\section{主要研究内容与贡献}
+
+针对上述四项问题，本文面向Arm SME/SME2架构，按照输入稀疏算子、输出稀疏算子、异构多核并行与稀疏注意力应用四个部分展开设计与验证，主要研究内容如下：
+
+\begin{enumerate}
+  \item \textbf{面向输入稀疏的SME外积SpMM优化}：利用SME行谓词特性，采用基于行窗口划分与无冲突列合并的OP-MCF格式提高稀疏槽位填充密度；在微内核层面结合多ZA子块并行外积、软件前瞻预取以及矩阵-向量混合执行，兼顾规则密集槽与零散稀疏片段，在Apple M4和LX2单线程FP64评估中显著超越现有CPU稀疏库。
+  \item \textbf{面向输出稀疏的SME2多向量点积SDDMM优化}：绕开二维外积在稀疏输出下的冗余计算，基于SME2多向量逐元素乘加与ZA一维向量视图设计四路采样点积内核；提出跨行尾部组批（将四路覆盖率提升至99.99\%）、局部窗口跨行公共列右操作数复用与多组ZA软件流水（平均CPI下降11.28\%），在Apple M4、M5上相对优化NEON基线取得稳定多倍加速，并量化了离线任务计划的复用摊销边界。
+  \item \textbf{面向异构多核的稀疏计算并行调度}：针对大小核异构算力与核心簇共享SME资源约束，为SpMM设计基于完整行窗口的进度监测与动态工作窃取策略，为SDDMM设计完整行块划分、常驻线程池、外层Streaming作用域复用及SME/NEON共享原子队列动态调度，减少不规则稀疏任务下的线程尾部等待。
+  \item \textbf{稀疏注意力的跨算子融合与应用落地}：将SDDMM与SpMM接入ogbn-arxiv图节点分类（3层Graph Transformer）与WikiText-2长文本掩码预测（12层Longformer-base-4096）两类完整模型。提出固定结构复用、CSR至OP-MCF数值位置映射$\pi(e)$及L1行分块向量化Softmax直写融合机制，省去中间CSR权重数组的整趟读写；在FP64与FP32下均保持100.00\%的Top-1预测一致率，相对原生框架在全部配置下稳定获益，并通过白盒消融与五阶段拆分阐明端到端加速上限。
+\end{enumerate}
+
+\section{论文组织结构}
+
+本文共分为七章，各章内容安排如下：
+
+\begin{itemize}
+  \item \textbf{第\ref{chap:chapter1}章 绪论}：阐述稀疏矩阵计算与Arm SME架构的研究背景与意义，综述SpMM、SDDMM与稀疏注意力应用的国内外研究现状，凝练本文拟解决的核心挑战、主要贡献与章节组织。
+  \item \textbf{第\ref{chap:chapter2}章 相关技术与稀疏计算性能瓶颈分析}：介绍CSR与分块稀疏表示、SpMM与SDDMM数学定义、Arm NEON/Streaming SVE/SME/SME2体系结构特性，从计算适配性、访存局部性与异构多核三个层面剖析性能瓶颈，并明确全篇统一的实验平台与评价方法。
+  \item \textbf{第\ref{chap:chapter3}章 面向输入稀疏的SME外积计算优化}：围绕SpMM算子，介绍OP-MCF压缩格式、多ZA子块并行外积、数据预取与矩阵-向量混合微内核协同设计，并给出单线程性能对比、累计消融与机制分析。
+  \item \textbf{第\ref{chap:chapter4}章 面向输出稀疏的SME多向量点积优化}：围绕SDDMM算子，详细阐述四路采样点积内核、跨行尾部组批、跨行公共列右操作数复用与多组ZA软件流水设计，报告单线程性能评估、结构覆盖率、硬件CPI及预处理摊销分析。
+  \item \textbf{第\ref{chap:chapter5}章 面向异构多核的稀疏计算并行优化}：针对大小核异构与共享SME资源约束，分别介绍SpMM动态工作窃取与SDDMM共享原子队列动态调度机制，评估两类算子的线程扩展性与负载均衡效果。
+  \item \textbf{第\ref{chap:chapter6}章 稀疏注意力的跨算子优化与应用验证}：面向图节点分类与Longformer长文本掩码预测，阐述固定结构复用、数值位置映射与Softmax--OP-MCF跨算子融合实现，在FP64与FP32下开展数值一致性校验、原生框架对比、同链路消融与阶段开销分析。
+  \item \textbf{第\ref{chap:chapter7}章 总结与展望}：总结全篇研究工作与核心结论，客观分析当前局限并展望未来研究方向。
+\end{itemize}

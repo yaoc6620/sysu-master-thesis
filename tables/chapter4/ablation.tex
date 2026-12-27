@@ -1,0 +1,17 @@
+\begin{table}[htbp]
+\centering
+\caption{M5单线程逐步优化的中位加速比}
+\label{tab:sddmm-ablation}
+\small
+\begin{tabular}{rrrr}
+\toprule
+$D$ & Direct/NEON & TailBatch/Direct & Pipeline4/TailBatch \\
+\midrule
+8 & 0.244 & 1.341 & 1.023 \\
+16 & 0.365 & 1.338 & 0.968 \\
+64 & 0.860 & 1.793 & 1.016 \\
+128 & 1.255 & 1.516 & 1.125 \\
+256 & 1.367 & 1.340 & 1.084 \\
+\bottomrule
+\end{tabular}
+\end{table}

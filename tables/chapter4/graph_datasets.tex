@@ -1,0 +1,29 @@
+% 名称、阶数与采样位置数取自 ASM-SpMM 表1；最后一列为 E/M，保留两位小数。
+\begin{table}[htb]
+  \centering
+  \caption{面向多线程SDDMM的图数据集及采样规模}
+  \label{tab:sddmm-graph-datasets}
+  \small
+  \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrrr@{}}
+    \toprule
+    数据集 & 简称 & 矩阵阶数 $M$ & 采样位置数 $E$ & 平均每行采样数 \\
+    \midrule
+    YeastH       & YH                  & 3,138,114 &   6,487,230 &   2.07 \\
+    OVCAR-8H     & OH                  & 1,889,542 &   3,946,402 &   2.09 \\
+    Yeast        & Yt                  & 1,710,902 &   3,636,546 &   2.13 \\
+    roadNet-CA   & rCA                 & 1,971,281 &   5,533,214 &   2.81 \\
+    roadNet-PA   & rPA                 & 1,090,920 &   3,083,796 &   2.83 \\
+    DD           & DD                  &   334,925 &   1,686,092 &   5.03 \\
+    web-BerkStan & WB                  &   685,230 &   7,600,595 &  11.09 \\
+    PPI          & ppi                 &    56,944 &     818,716 &  14.38 \\
+    FraudYelp-RSR& FY-RSR              &    45,954 &   6,805,486 & 148.09 \\
+    reddit       & reddit              &   232,965 & 114,848,857 & 492.99 \\
+    ddi          & ddi                 &     4,267 &   2,140,089 & 501.54 \\
+    protein      & protein             &   132,534 &  79,255,038 & 598.00 \\
+    \bottomrule
+  \end{tabular*}
+  \par\smallskip
+  \begin{minipage}{\linewidth}
+    \footnotesize 注：各图的邻接矩阵均为方阵，规模统计见文献\cite{jiang2026asmspmm}。本章多线程实验使用ddi、ppi、FY-RSR和rCA四个图。ddi的采样结构由单向坐标重建：补齐反向位置，并为每个顶点添加自环。
+  \end{minipage}
+\end{table}

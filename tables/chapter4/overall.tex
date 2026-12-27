@@ -1,0 +1,17 @@
+\begin{table}[htbp]
+\centering
+\caption{M5上基础Pipeline4单线程方案的加速比}
+\label{tab:sddmm-overall}
+\small
+\begin{tabular}{rrrrr}
+\toprule
+$D$ & 有效矩阵数 & 对NEON中位 & 对NEON几何均值 & 对Streaming SVE中位 \\
+\midrule
+8 & 30 & 0.361 & 0.356 & 1.833 \\
+16 & 31 & 0.530 & 0.522 & 1.824 \\
+64 & 31 & 1.750 & 1.727 & 3.520 \\
+128 & 31 & 2.218 & 2.174 & 3.820 \\
+256 & 31 & 2.261 & 2.086 & 2.878 \\
+\bottomrule
+\end{tabular}
+\end{table}

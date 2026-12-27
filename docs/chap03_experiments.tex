@@ -1,0 +1,195 @@
+% !TeX root = ../main.tex
+% 数据来源：ASM-SpMM（PPoPP 2026）及用户提供的 SMESparse.pptx。
+% 此处整理已有实验，不表示在本次论文编辑中重新运行实验。
+% 逐图来源及尚未解决的口径差异见 writing/chapter3_experiment_sources.md。
+\section{单线程性能评估与分析}
+\label{sec:spmm-evaluation}
+
+本节按照单线程整体性能、内核消融与机制分析的顺序，对ASM-SpMM方案进行系统实验评估\cite{jiang2026asmspmm}。整体比较考察单线程完整方案相对现有实现的性能；消融和机制指标用于解释格式、内核与矩阵向量协同优化的作用。多线程扩展与负载均衡另在第\ref{chap:chapter5}章讨论。各项实验保持对应平台、精度和归一化基线一致，不将不同实验条件下的加速比直接叠加。
+
+\subsection{实验环境、数据集与比较基线}
+
+实验采用Apple M4与LX2平台，使用FP64数据类型和512位向量长度，一个向量可容纳8个双精度元素，编译器为Clang~16.0。M4平台具有4个性能核和6个能效核；LX2平台最多使用12个核心。按照ASM-SpMM的实验设置，M4的矩阵计算资源由核心簇共享，而LX2的各核心具备矩阵计算能力。该差异用于解释后续线程扩展结果，不能将线程数量直接等同于独立矩阵单元的数量。
+
+数据集包含表\ref{tab:spmm-datasets}所列的12个图输入，以及来自SuiteSparse Matrix Collection的80个通用稀疏矩阵测试案例\cite{kolodziej2019suitesparse}。图输入的矩阵阶数约为$4.3\times10^3$至$3.1\times10^6$，非零元素数约为$8.2\times10^5$至$1.1\times10^8$，平均行长度从2.07到598.00，覆盖短行图与平均连接度较高的图。SuiteSparse测试集覆盖小规模至$10^5$以上规模、对称与非对称方阵及矩形矩阵，并涵盖不同非零密度区间。
+
+\begin{table}[htb]
+ \centering
+ \small
+ \caption{SpMM实验中的图数据集统计}
+ \label{tab:spmm-datasets}
+ \begin{tabular}{llrrr}
+  \toprule
+  数据集 & 简称 & 矩阵阶数$M=K$ & 非零元素数 & 平均行长度\\
+  \midrule
+  YeastH & YH & 3,138,114 & 6,487,230 & 2.07\\
+  OVCAR-8H & OH & 1,889,542 & 3,946,402 & 2.09\\
+  Yeast & Yt & 1,710,902 & 3,636,546 & 2.13\\
+  roadNet-CA & rCA & 1,971,281 & 5,533,214 & 2.81\\
+  roadNet-PA & rPA & 1,090,920 & 3,083,796 & 2.83\\
+  DD & DD & 334,925 & 1,686,092 & 5.03\\
+  web-BerkStan & WB & 685,230 & 7,600,595 & 11.09\\
+  PPI & ppi & 56,944 & 818,716 & 14.38\\
+  FraudYelp-RSR & FY-RSR & 45,954 & 6,805,486 & 148.09\\
+  reddit & reddit & 232,965 & 114,848,857 & 492.99\\
+  ddi & ddi & 4,267 & 2,140,089 & 501.54\\
+  protein & protein & 132,534 & 79,255,038 & 598.00\\
+  \bottomrule
+ \end{tabular}
+ \par\smallskip
+ \parbox{0.95\textwidth}{\footnotesize 图数据集来源包括TC-GNN\cite{wang2023tcgnn}、SNAP\cite{leskovec2016snap}、OGB\cite{hu2021ogb}与DGL\cite{wang2019dgl}，表内统计为完整图规模。}
+\end{table}
+
+整体性能比较采用ArmPL~24.10、Armadillo~14.6.0、SuiteSparse中的Cholmod~5.3.3\cite{kolodziej2019suitesparse}、Eigen~3.4.0和MP-SpMM\cite{zheng2023mpspmm}作为基线。本节聚焦单线程算子执行阶段性能，格式转换的复用条件在第\ref{sec:spmm-preprocess-eval}节单独讨论，端到端完整模型应用验证统一在第\ref{chap:chapter6}章展开。
+
+\subsection{整体性能对比}
+
+整体比较采用单线程执行，使用稠密矩阵输出宽度$N=512$与$N=1024$的性能汇总结果。图\ref{fig:spmm-overall-results}给出了M4平台上各实现相对Cholmod的归一化性能。对于相同矩阵与输出宽度，某实现的加速比定义为
+\begin{equation}
+ S=\frac{T_{\mathrm{Cholmod}}}{T_{\mathrm{method}}}.
+ \label{eq:spmm-overall-speedup}
+\end{equation}
+图中Cholmod对应$1\times$，最后一组SuiteSparse*表示该组矩阵的几何平均加速比，而不是一张名为SuiteSparse的矩阵。对于$p$个测试案例，加速比的几何平均为
+\begin{equation}
+ S_{\mathrm{geo}}=\exp\left(\frac{1}{p}\sum_{i=1}^{p}\ln S_i\right).
+ \label{eq:spmm-geomean}
+\end{equation}
+
+\begin{figure}[htb]
+ \centering
+ \includegraphics[width=\textwidth]{image/chapter3/spmm_overall.pdf}
+ \caption{M4平台上的SpMM整体性能比较}
+ \label{fig:spmm-overall-results}
+\end{figure}
+
+在12个图输入上，ASM-SpMM相对Cholmod的加速比为$3.37\times$至$7.91\times$。其中Yt为$3.37\times$，FY-RSR为$7.91\times$，protein为$7.21\times$，表明该方案既能处理短行结构，也能利用较高平均行长度带来的有效计算密度。其收益不是简单地由非零元素总数决定：例如，输入规模较小但平均行长度较高的FY-RSR仍获得较大的加速，说明稀疏结构与内核映射同样重要。
+
+表\ref{tab:spmm-speedup-distribution}进一步给出SuiteSparse 80个测试案例的加速比分布。相对ArmPL、Armadillo和Eigen，ASM-SpMM的优势主要集中在较高加速区间；相对稀疏专用实现Cholmod与MP-SpMM，收益则更加温和。在M4上，相对Cholmod与MP-SpMM的几何平均加速比分别为$4.78\times$和$2.94\times$；在LX2上分别为$4.32\times$和$2.62\times$。两个平台均取得收益，说明面向SME的格式与内核优化并非只在单一平台上有效，但不同平台的绝对性能与扩展规律仍需分别分析。
+
+\begin{table}[htb]
+ \centering
+ \small
+ \setlength{\tabcolsep}{5pt}
+ \caption{SuiteSparse测试中ASM-SpMM相对各基线的加速比分布}
+ \label{tab:spmm-speedup-distribution}
+ \begin{tabular}{llrrrrr}
+  \toprule
+  平台 & 加速区间 & ArmPL & Armadillo & Eigen & Cholmod & MP-SpMM\\
+  \midrule
+  \multirow{5}{*}{LX2} & $1\sim2\times$ & 1.3\% & 1.3\% & 0.0\% & 3.9\% & 2.6\%\\
+  & $2\sim4\times$ & 1.3\% & 0.0\% & 0.0\% & 37.7\% & 70.5\%\\
+  & $4\sim8\times$ & 16.9\% & 1.3\% & 1.3\% & 41.6\% & 23.0\%\\
+  & $>8\times$ & 80.5\% & 97.4\% & 98.7\% & 16.9\% & 3.9\%\\
+  & 几何平均 & \textbf{9.69} & \textbf{16.43} & \textbf{19.53} & \textbf{4.32} & \textbf{2.62}\\
+  \midrule
+  \multirow{5}{*}{M4} & $1\sim2\times$ & 0.0\% & 0.0\% & 0.0\% & 0.0\% & 2.7\%\\
+  & $2\sim4\times$ & 1.3\% & 3.9\% & 1.1\% & 15.6\% & 25.3\%\\
+  & $4\sim8\times$ & 6.5\% & 10.4\% & 2.4\% & 28.6\% & 32.0\%\\
+  & $>8\times$ & 92.2\% & 85.7\% & 96.5\% & 55.8\% & 40.0\%\\
+  & 几何平均 & \textbf{11.81} & \textbf{15.12} & \textbf{18.62} & \textbf{4.78} & \textbf{2.94}\\
+  \bottomrule
+ \end{tabular}
+\end{table}
+
+\subsection{压缩格式与计算内核消融}
+
+累计消融在M4平台上固定$N=1024$并采用单线程，以关闭多线程的MP-SpMM为Base。依次加入基础SME外积实现、多子块并行（MT）、OP-MCF格式（FM）、流水与数据预取（PR）、矩阵与向量协同（VC）。所有阶段相对同一个Base归一化，如图\ref{fig:spmm-ablation-results}所示，用于区分仅使用矩阵指令与针对SME进行系统优化的效果。
+
+\begin{figure}[htb]
+ \centering
+ \includegraphics[width=\textwidth]{image/chapter3/spmm_ablation.pdf}
+ \caption{M4平台上的单线程累计消融}
+ \label{fig:spmm-ablation-results}
+\end{figure}
+
+直接使用SME仅得到$1.04\times$至$1.28\times$的加速，说明指令吞吐能力并不能自动消除稀疏输入造成的低利用率。加入MT后，FY-RSR从$1.28\times$提高到$2.92\times$，ddi从$1.04\times$提高到$2.18\times$；加入FM后，二者进一步达到$4.23\times$和$2.63\times$。这说明独立累加任务的增加与稀疏数据表示的适配是两项互补优化：前者扩大可并行执行的计算，后者提高每次数据供给的有效程度。
+
+PR在四个输入上进一步带来约2.8\%至6.3\%的增量收益；VC使完整方案相对Base的加速比分别达到FY-RSR的$4.83\times$、rCA的$2.12\times$、ddi的$2.98\times$与ppi的$3.24\times$（增量收益按相邻阶段加速比之比计算）。
+
+格式机制采用每个稀疏数值向量槽的平均有效非零数描述。这一指标沿用ASM-SpMM的定义，其统计思路与DTC-SpMM和Acc-SpMM中的MeanNnzTC指标相近\cite{fan2024dtcspmm,zhao2025accspmm}，但这里的基本单位是SME数值向量槽。若输入含$\mathrm{NNZ}$个非零元素，转换后需要$Q$个数值槽，则
+\begin{equation}
+ \overline{n}_{\mathrm{slot}}=\frac{\mathrm{NNZ}}{Q}.
+ \label{eq:spmm-mean-nnz-slot}
+\end{equation}
+512位FP64数值槽最多容纳8个有效元素。配套格式实验中，OP-MCF在所列图输入上的该指标达到4.10至6.34（如YH为6.00、rCA为5.80、protein为4.10），表明合并后的数值槽显著减少了稀疏数值加载次数；计算时各原始列再配合各自的谓词与对应稠密行完成外积。
+% 暂不插入SMESparse第20页的完整格式比较：CSR=0.2与原文CSR=1定义冲突，
+% 且FY-RSR的DTC-LSH=4.5、AccOrder=6.8不支持原文“0.6--2.3”的范围结论。
+
+图\ref{fig:spmm-multitile-results}单独比较不同ZA子块数量，图例中的tile表示ZA子块，以单子块为$1\times$。采用8个子块后，protein、FY-RSR和ppi分别达到$3.11\times$、$3.09\times$和$2.86\times$，Yt与YH则分别为$1.55\times$与$1.58\times$。多子块增加独立累加任务，但实际收益还受到稀疏数据供给与可用计算量的约束，因此并不随子块数量等比例增长。
+
+\begin{figure}[htb]
+ \centering
+ \includegraphics[width=0.96\textwidth]{image/chapter3/spmm_multitile.pdf}
+ \caption{不同ZA子块数量的性能比较}
+ \label{fig:spmm-multitile-results}
+\end{figure}
+
+图\ref{fig:spmm-prefetch-results}比较了基础版本与预取优化版本的末级缓存（LLC）未命中率。采用预取优化后，各数据集的未命中率整体由30\%$\sim$61\%降至23\%$\sim$38\%（降幅6至23个百分点），其中protein由61\%降至38\%，FY-RSR由48\%降至32\%。缓存未命中率的显著下降直观反映了不规则稠密行访问局部性的改善，与累计消融中的PR加速收益相互印证。
+
+\begin{figure}[htb]
+ \centering
+ \includegraphics[width=0.96\textwidth]{image/chapter3/spmm_prefetch.pdf}
+ \caption{预取相关优化前后的末级缓存未命中率}
+ \label{fig:spmm-prefetch-results}
+\end{figure}
+
+\subsection{矩阵与向量协同效果分析}
+
+为区分矩阵与向量协同的贡献，表\ref{tab:spmm-hybrid-results}在M4平台上比较Vector-only、Matrix-only和Hybrid三种内核的吞吐率。混合内核在四个输入上均高于单独矩阵路径，其中rCA从16.42提升至19.43~GFLOPS，FY-RSR从49.72提升至55.245~GFLOPS，ppi从29.84提升至33.67~GFLOPS。相对Matrix-only，四个输入的增量提升约为8.8\%至18.3\%。
+
+\begin{table}[htb]
+ \centering
+ \small
+ \caption{M4平台上向量、矩阵与混合内核的吞吐率及协同效率}
+ \label{tab:spmm-hybrid-results}
+ \begin{tabular}{lrrrr}
+  \toprule
+  数据集 & 向量内核 & 矩阵内核 & 混合内核 & 协同效率\\
+  & \multicolumn{3}{c}{吞吐率（GFLOPS）} & $\eta_{\mathrm{hybrid}}$\\
+  \midrule
+  rCA & 8.45 & 16.42 & 19.43 & 0.78\\
+  FY-RSR & 11.44 & 49.72 & 55.245 & 0.90\\
+  ddi & 11.85 & 31.82 & 34.62 & 0.79\\
+  ppi & 10.01 & 29.84 & 33.67 & 0.84\\
+  \bottomrule
+ \end{tabular}
+\end{table}
+
+协同效率按混合吞吐率与两条独立路径吞吐率之和的比值定义：
+\begin{equation}
+ \eta_{\mathrm{hybrid}}=
+ \frac{P_{\mathrm{hybrid}}}{P_{\mathrm{matrix}}+P_{\mathrm{vector}}}.
+ \label{eq:spmm-hybrid-efficiency}
+\end{equation}
+其中$P$表示同一对照实验中的吞吐率。表中效率为0.78至0.90，说明混合执行获得了额外吞吐，但没有达到独立性能的简单相加。原因在于两条路径并非拥有完全独立的数据供给与调度资源，仍存在访存竞争、任务划分和结果合流开销。核内交错调度能够缓解这些开销，但不能消除全部共享资源约束。
+
+\subsection{硬件效率与稀疏程度的关系}
+
+为进一步隔离矩阵规模变化的影响，本节固定稀疏矩阵规模为$500\times500$，在M4单个性能核上将非零密度从0.1\%变化到10\%，观察SME利用率和能效，如图\ref{fig:spmm-efficiency-results}所示。随着非零密度增加，SME利用率从5.2\%提高到16.5\%，能效从2.32提高到4.31~GFLOPS/W。相对于真实输入之间同时变化的规模与结构，该微基准提供了一个固定矩阵规模的补充观察。
+
+\begin{figure}[htb]
+ \centering
+ \includegraphics[width=0.85\textwidth]{image/chapter3/spmm_efficiency.pdf}
+ \caption{SME利用率与能效随非零密度的变化}
+ \label{fig:spmm-efficiency-results}
+\end{figure}
+
+实验中利用\texttt{powermetrics}采集功耗，并以吞吐率与功耗之比计算能效。曲线显示，随着有效非零密度提高，索引与数据准备成本由更多算术操作分摊，SME利用率与能效同步提升，进一步印证了OP-MCF通过压缩提升局部有效密度的设计思路。
+
+\subsection{预处理开销与适用范围}
+\label{sec:spmm-preprocess-eval}
+
+OP-MCF需要在执行前完成格式转换，其适用条件是稀疏结构能够被重复使用。DTC-SpMM、Acc-SpMM和TC-GNN同样采用预处理稀疏结构并在后续计算中复用的思路\cite{fan2024dtcspmm,zhao2025accspmm,wang2023tcgnn}。设预处理时间为$T_{\mathrm{prep}}$、基线单次执行时间为$T_{\mathrm{base}}$、优化后单次执行时间为$T_{\mathrm{opt}}$，重复调用$R$次时，需要比较
+\begin{equation}
+ T_{\mathrm{prep}}+RT_{\mathrm{opt}}
+ \quad\text{与}\quad RT_{\mathrm{base}}.
+ \label{eq:spmm-amortization}
+\end{equation}
+当$T_{\mathrm{base}}>T_{\mathrm{opt}}$时，只有满足
+\begin{equation}
+ R\geq\frac{T_{\mathrm{prep}}}{T_{\mathrm{base}}-T_{\mathrm{opt}}}
+ \label{eq:spmm-break-even}
+\end{equation}
+才能使预处理与重复执行的总时间不劣于基线。对固定图的多层、多轮计算，窗口、索引和掩码可重复利用；对稀疏结构频繁变化或只调用一次的任务，则不能仅凭主内核加速判断总体收益。
+
+M4与LX2上的结果说明，行窗口压缩、谓词外积与多子块执行具有跨平台应用的基础。同时，该方法在浮点精度维度同样具备直接可迁移性：OP-MCF的行窗口划分、启发式排序与无冲突列合并逻辑本身不依赖具体浮点位宽，从本章FP64迁移至深度学习常用的FP32时，在512位向量长度下只需将窗口高度$L=V/b$由8扩展为16、位置掩码由8位扩为16位，并将外积累加由8个$8\times 8$的\texttt{ZA.D}子块切换为4个$16\times 16$的\texttt{ZA.S}子块（单次输出列块宽度仍保持$4\times 16=64$列），单条外积指令可覆盖的乘加规模随之扩大且更宽行窗口提供了更多互补列合并机会。第\ref{chap:chapter6}章的FP32稀疏注意力实验直接验证了这一跨精度迁移效果。总体而言，迁移到不同SME平台或数据类型时，窗口高度、ZA布局、展开程度和任务份额需随硬件参数调整，可迁移的是计算组织方法，而不是某个平台或精度下的固定参数与加速比。

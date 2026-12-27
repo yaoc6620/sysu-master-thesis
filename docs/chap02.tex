@@ -1,0 +1,193 @@
+% !TeX root = ../main.tex
+\chapter{相关技术与稀疏计算性能瓶颈分析}
+\label{chap:chapter2}
+
+稀疏矩阵计算在科学计算、图神经网络与长序列稀疏注意力等任务中广泛存在。与稠密矩阵乘法不同，稀疏矩阵的非零元素分布高度不规则，传统面向规则稠密分块的加速方法往往难以直接获得理想性能。Armv9-A体系结构引入的可伸缩矩阵扩展（Scalable Matrix Extension，SME）及其后续版本SME2为通用处理器提供了专用矩阵累加存储、谓词外积指令与多向量乘加指令，使在CPU端高效执行矩阵计算成为可能。本章系统介绍稀疏矩阵表示与核心计算模式、Arm向量与矩阵扩展架构、稀疏计算与SME硬件机制的适配关系、异构多核并行瓶颈，以及本文统一的实验平台与评价方法，为后续各章的算子优化与应用设计奠定基础。
+
+\section{稀疏矩阵计算模式}
+
+\subsection{CSR与分块稀疏表示}
+
+在通用稀疏矩阵计算中，为避免存储大量零元素，通常仅保存非零元素数值及其坐标索引\cite{saad2003iterative}。最常用的压缩稀疏行（Compressed Sparse Row，CSR）格式使用三个一维数组表示尺寸为$M\times K$、包含$E$个非零元素的稀疏矩阵：行指针数组\texttt{row\_ptr}（长度为$M+1$）记录每行非零元素在数值数组中的起止偏移，列索引数组\texttt{col\_idx}（长度为$E$）保存每个非零元素的列号，数值数组\texttt{val}（长度为$E$）保存对应的非零数值。CSR具有存储紧凑、按行顺序遍历友好等优点，是科学计算库与深度学习框架最通用的基础稀疏表示；但其逐元素间接寻址特性使得相邻非零元素的列索引缺乏空间规则性，难以直接喂入面向规则二维块的矩阵计算单元。
+
+为适配硬件矩阵计算单元（如GPU Tensor Core与CPU矩阵扩展），已有研究提出了块压缩稀疏行（Block CSR，BCSR）及面向固定矩阵块的稀疏列压缩表示\cite{saad2003iterative,wang2023tcgnn,fan2024dtcspmm,zhao2025accspmm}。BCSR将稀疏矩阵划分为固定大小的$b_r\times b_c$二维子块并仅存储非空块，虽然简化了计算调度，但在真实图与科学计算矩阵高度离散的稀疏模式下，非空块内部仍包含大量显式填充零，造成存储膨胀与无效算术操作。面向固定矩阵块的列压缩方法在行窗口内剔除全零列并将有效列紧密排列后按固定宽度切块，较常规BCSR有所改进，但单列内部的空行及块尾填充零依然存在。表\ref{tab:sparse-formats-compare}对比了上述几类典型稀疏表示的结构特点及在Arm SME上的适配差异。
+
+\begin{table}[htb]
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \caption{典型稀疏矩阵表示及其在Arm SME上的适配特征对比}
+  \label{tab:sparse-formats-compare}
+  \begin{tabular}{@{}p{0.22\linewidth}p{0.21\linewidth}p{0.20\linewidth}p{0.31\linewidth}@{}}
+    \toprule
+    稀疏表示 & 组织粒度 & 零填充特征 & SME适配特点 \\
+    \midrule
+    CSR\cite{saad2003iterative} & 逐行非零元素 & 无显式零填充 & 访存不规则，难直接喂入外积 \\
+    BCSR\cite{saad2003iterative} & 固定$b_r\times b_c$二维块 & 块内大量零填充 & 稀疏度高时子块利用率低 \\
+    列压缩二维块\cite{wang2023tcgnn,fan2024dtcspmm} & 行窗口剔除空列切块 & 列内空行与块尾补零 & 仍需对块内零元素执行乘加 \\
+    行窗口无冲突列合并\cite{jiang2026asmspmm} & 行窗口与互补列槽 & 仅槽内未占满位补零 & 结合行谓词消除无效外积 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{SpMM与SDDMM的数学定义}
+
+在稀疏深度学习与图分析工作负载中，稀疏矩阵-稠密矩阵乘法（Sparse Matrix-Matrix Multiplication，SpMM）与采样稠密-稠密矩阵乘法（Sampled Dense-Dense Matrix Multiplication，SDDMM）是两类最具代表性的核心算子\cite{gale2020sparsegpu}，分别对应\textbf{输入稀疏}与\textbf{输出稀疏}两种截然不同的稀疏计算模式：
+
+\begin{enumerate}
+  \item \textbf{SpMM（输入稀疏）}：给定稀疏矩阵$A\in\mathbb{R}^{M\times K}$与稠密矩阵$B\in\mathbb{R}^{K\times N}$，计算稠密输出矩阵$C=AB\in\mathbb{R}^{M\times N}$。记$A$的第$i$行非零列集合为$\Omega_i=\{k\mid A_{ik}\neq 0\}$，则输出的每个元素表示为
+  \begin{equation}
+    C_{ij}=\sum_{k\in\Omega_i}A_{ik}B_{kj},\qquad 0\leq i<M,\; 0\leq j<N.
+    \label{eq:ch2-spmm}
+  \end{equation}
+  从列视角改写，SpMM等价于对每个公共维索引$k$，将稀疏列向量$A[:,k]$与稠密行向量$B[k,:]$的外积累加至输出矩阵$C$，即$C=\sum_{k=0}^{K-1}A[:,k]\,B[k,:]$。在图神经网络与稀疏注意力中，SpMM承担按邻接或注意力权重对邻居特征向量进行加权聚合的角色\cite{zhang2019gcnreview}。
+
+  \item \textbf{SDDMM（输出稀疏）}：给定两个稠密矩阵$A\in\mathbb{R}^{M\times D}$、$B\in\mathbb{R}^{D\times N}$以及二值稀疏采样矩阵$P\in\{0,1\}^{M\times N}$（其非零采样位置集合记为$\Omega$），仅在采样位置上计算矩阵乘积并输出稀疏结果矩阵$S=P\odot(AB)$，其中$\odot$表示哈达玛积（逐元素相乘）。对于每个采样位置$(i,j)\in\Omega$，其计算定义为长度为$D$的向量点积：
+  \begin{equation}
+    S_{ij}=\sum_{f=0}^{D-1}A_{if}B_{fj}=\sum_{f=0}^{D-1}A_{if}B_{T,jf},\qquad (i,j)\in\Omega,
+    \label{eq:ch2-sddmm}
+  \end{equation}
+  其中$B_T=B^\top\in\mathbb{R}^{N\times D}$。在图注意力网络（如Graph Transformer\cite{shi2021unimp}）与长文本稀疏注意力模型（如Longformer\cite{beltagy2020longformer}）中，SDDMM负责计算指定稀疏位置上的查询-键相关性分数，随后经行Softmax归一化生成稀疏注意力权重，再交由SpMM完成值向量的稀疏聚合，二者首尾衔接构成完整的稀疏注意力前向链路。
+\end{enumerate}
+
+\section{Arm向量与矩阵计算架构}
+
+\subsection{NEON、SVE与Streaming SVE}
+
+Armv8-A及Armv9-A处理器面向数据级并行依次提供了三代SIMD与矩阵计算扩展：Advanced SIMD（NEON）、可伸缩向量扩展（Scalable Vector Extension，SVE/SVE2）以及可伸缩矩阵扩展（SME/SME2）\cite{stephens2017sve,armsme2026guide,armacle2026}。
+
+NEON是AArch64的基础固定宽度向量扩展，提供32个128位向量寄存器（\texttt{V0}--\texttt{V31}），每条指令可同时处理2个FP64或4个FP32元素，在所有性能核与能效核上均原生可用。SVE在此基础上提出向量长度无关（Vector Length Agnostic，VLA）编程模型，提供32个可伸缩数据向量寄存器（\texttt{Z0}--\texttt{Z31}）与16个谓词寄存器（\texttt{P0}--\texttt{P15}），允许同一份二进制代码在128位至2,048位不同硬件向量长度（Vector Length，VL）上透明运行，并通过逐通道谓词控制自然处理循环边界与条件分支\cite{stephens2017sve}。
+
+Arm SME进一步引入了称为\textbf{Streaming SVE模式}的专用执行状态（由处理器状态位\texttt{PSTATE.SM}控制）\cite{armsme2026guide}。程序通过\texttt{SMSTART}/\texttt{SMSTOP}指令（在C/C++中对应Arm C Language Extensions的\texttt{\_\_arm\_streaming}属性\cite{armacle2026}）进入或退出该模式。在Streaming SVE模式下，处理器启用独立于常规SVE的\textbf{流向量长度}（Streaming Vector Length，SVL，为128位至2,048位之间的2的幂），可执行面向高吞吐数据流的SVE2指令子集与全部SME矩阵指令。在本文使用的Apple M4、Apple M5及LX2平台上，硬件均实现$\mathrm{SVL}=512$位（64字节），单个向量寄存器在FP64下容纳$L=8$个元素、在FP32下容纳$L=16$个元素。需要指出，不同厂商在常规SVE与Streaming SVE的组合上存在实现差异：LX2处理器具备独立的常规SVE向量扩展，可在非Streaming状态下直接执行SVE指令；而Apple M4与Apple M5不提供常规模式下的独立SVE，仅在进入Streaming SVE模式后开放SVE指令，常规模式下则由128位NEON承担通用向量计算。因此，后文在Apple M4/M5上开展的SDDMM向量基线与不足四路尾部的兜底路径均明确标称为Streaming SVE。由于模式切换伴随向量寄存器状态清零与微架构上下文开销，高性能内核通常在批量计算外层建立Streaming作用域，避免在细粒度循环内频繁切入切出。
+
+\subsection{SME外积计算与ZA存储}
+
+为支撑高吞吐矩阵累加，SME在通用向量寄存器\texttt{Z0}--\texttt{Z31}之外新增了一块独立的二维架构存储状态——\textbf{ZA矩阵累加阵列}（由状态位\texttt{PSTATE.ZA}使能）\cite{armsme2026guide,remke2024hellosme}。ZA阵列的物理尺寸由流向量长度唯一确定，总容量为$\mathrm{SVL}\times\mathrm{SVL}$比特（等价于$\mathrm{SVLB}\times\mathrm{SVLB}$字节，其中$\mathrm{SVLB}=\mathrm{SVL}/8$）。在$\mathrm{SVL}=512$位的平台上，ZA阵列由64行、每行64字节组成，总计4\,KB片上矩阵累加存储。
+
+按照参与运算的数据元素位宽，SME硬件可将同一块ZA阵列动态解释为不同数量的独立二维正方形\textbf{ZA子块}（tile）\cite{armsme2026guide}：处理8位整数时为1个子块（\texttt{ZA0.B}），16位元素时为2个子块（\texttt{ZA0.H}--\texttt{ZA1.H}），32位单精度元素时为4个子块（\texttt{ZA0.S}--\texttt{ZA3.S}，每块$16\times 16$个FP32元素），64位双精度元素时为8个子块（\texttt{ZA0.D}--\texttt{ZA7.D}，每块$8\times 8$个FP64元素）。各子块的行切片在ZA阵列内部交错分布，且支持按水平切片（\texttt{ZAdaH}）与垂直切片（\texttt{ZAdaV}）与\texttt{Z}向量寄存器或内存之间直接搬移，便于高效完成累加结果写回与片上转置。
+
+SME的核心计算指令为\textbf{谓词外积累加}（如双精度浮点指令\texttt{FMOPA}）。如图\ref{fig:ch2-sme-arch}(a)所示，一条\texttt{FMOPA}指令接收两个长度为$L$的源向量寄存器\texttt{Zn}、\texttt{Zm}以及两个控制谓词\texttt{Pn}、\texttt{Pm}，在单条指令内计算$L\times L$个乘积并累加至指定二维子块\texttt{ZAda}中：
+\begin{equation}
+  \texttt{ZAda}[r,c]\leftarrow\texttt{ZAda}[r,c]+\texttt{Zn}[r]\cdot\texttt{Zm}[c],\qquad
+  \texttt{Pn}[r]=1\;\wedge\;\texttt{Pm}[c]=1.
+  \label{eq:ch2-fmopa}
+\end{equation}
+当某一行谓词\texttt{Pn}$[r]=0$或列谓词\texttt{Pm}$[c]=0$时，对应通道被硬件屏蔽而不修改累加结果。在$\mathrm{SVL}=512$位与FP64下，单条\texttt{FMOPA}指令即可表达$8\times 8=64$次双精度乘加运算，同时仅需加载两个长度为8的输入向量，大幅提升了算术密度与寄存器复用率。
+
+\begin{figure}[htb]
+  \centering
+  \includegraphics[width=\linewidth]{image/chapter2/fig2_1_sme_arch.pdf}
+  \caption{Arm SME/SME2的ZA累加存储视图与两类核心计算模式}
+  \label{fig:ch2-sme-arch}
+\end{figure}
+
+\subsection{SME2多向量乘加}
+
+SME2在初代SME基础上扩展了面向非二维外积场景的\textbf{多向量指令集}、多向量谓词以及512位查找表寄存器\texttt{ZT0}\cite{armsme2026guide}。与本文输出稀疏计算直接相关的是SME2对ZA阵列新增的\textbf{一维单向量与多向量组视图}：在$\mathrm{SVL}=512$位平台上，ZA阵列的64行可直接被寻址为64条独立的512位累加向量，并按2路（\texttt{VGx2}）或4路（\texttt{VGx4}）成组操作。
+
+如图\ref{fig:ch2-sme-arch}(b)所示，SME2提供的多向量浮点乘加指令\texttt{FMLA}允许单条指令将一个或多个源\texttt{Z}向量与一组连续的\texttt{Z}向量逐元素相乘，并将结果无中间舍入地累加到指定的一组ZA单向量位置中（在双精度下需硬件实现\texttt{FEAT\_SME2}与\texttt{FEAT\_SME\_F64F64}特性\cite{armsme2026guide,armacle2026}）。其典型形式包括两类：
+\begin{itemize}
+  \item \textbf{单向量配四向量乘加}（ACLE接口\texttt{svmla\_\allowbreak single\_\allowbreak za64\_\allowbreak f64\_\allowbreak vg1x4}）：将同一个左向量\texttt{Zm}分别与四个右向量$\{\texttt{Zn},\ldots,\texttt{Zn+3}\}$逐元素相乘，并累加到四条独立的ZA向量中，天然适合同一源行共享左操作数的四路点积；
+  \item \textbf{四向量配四向量乘加}（ACLE接口\texttt{svmla\_\allowbreak za64\_\allowbreak f64\_\allowbreak vg1x4}）：将四个独立左向量与四个独立右向量一一对应相乘并累加到四条ZA向量中，可用于跨不同源行的尾部采样点积组批。
+\end{itemize}
+通过这一机制，ZA阵列不再局限于规整的二维外积累加，而可以同时缓存多条相互独立的分段点积部分和，在所有特征分块累加完毕后再执行水平归约得到最终标量结果。
+
+\section{稀疏计算与SME计算机制的适配性分析}
+
+\subsection{输入稀疏与外积计算的适配}
+
+由式\eqref{eq:ch2-spmm}与式\eqref{eq:ch2-fmopa}可见，输入稀疏的SpMM在计算形态上与SME外积指令高度契合：固定稀疏矩阵$A$的某一列$k$，只需加载该列在当前行窗口内的非零数值向量与稠密矩阵$B$的第$k$行，即可通过一次外积累加同时更新输出矩阵$C$中至多$L\times L$个元素，使稠密行$B[k,:]$在行窗口内的所有有效非零行之间得到充分复用。
+
+然而，直接将常规CSR或二维块压缩映射到SME外积会遭遇显著的效率瓶颈。一方面，原始稀疏列在长度为$L$的行窗口内往往仅含1至2个非零元素，若为每一列单独构造输入向量并加载，大量向量通道为空，导致数值加载带宽与外积发射槽位严重浪费；另一方面，若沿用面向GPU Tensor Core的二维稠密块压缩，又会引入大量块内填充零。相比之下，SME外积指令具备独立的行谓词\texttt{Pn}，使得“物理上将行位置互补的多列合并存储于同一数值向量槽、计算时再按各原列的位置掩码分别恢复谓词并执行外积”成为可能\cite{jiang2026asmspmm}。第\ref{chap:chapter3}章正是基于这一硬件特性设计了OP-MCF稀疏格式与多子块混合微内核。
+
+\subsection{输出稀疏与多向量点积的适配}
+
+与SpMM相反，输出稀疏的SDDMM在输出端具有高度稀疏的采样模式$P$。若强行沿用二维外积指令计算一个$L\times L$的输出子块，则无论该子块内仅采样了1个位置还是全部$L^2$个位置，外积指令都必须对整个$L\times L$块执行乘加并在写回时丢弃未采样元素。在典型通用稀疏矩阵与图邻接矩阵中，局部$8\times 8$块内的非零采样密度通常极低，直接采用外积会产生数倍乃至数十倍的无效算术与写回开销。
+
+SME2的多向量逐元素乘加指令（图\ref{fig:ch2-sme-arch}(b)）从根源上避开了二维外积的无效计算：每条ZA累加向量只服务于一个真实存在的采样位置$(i,j)\in\Omega$，不依赖输出矩阵的局部稠密假设。然而，要充分发挥多向量点积内核的吞吐潜力，仍面临三项关键结构挑战：
+\begin{enumerate}
+  \item \textbf{行内尾部碎片}：若仅在单行内按4个采样位置成组，行度非4倍数的矩阵会产生大量余数位置（每行1至3个），在平均行度较小的图与稀疏矩阵中，这部分尾部采样位置占比可接近30\%，回退到标量或单向量路径将明显拉低多向量覆盖率；
+  \item \textbf{输入操作数复用不足}：行内四路任务虽复用了左操作数行向量$A[i,:]$，但不同源行访问相同目标列$j$时，右操作数$B_T[j,:]$仍会被重复加载；
+  \item \textbf{归约延迟与ZA容量利用}：单个四路点积仅占用64条ZA向量中的4条，且每个点积结束时的水平归约写回存在较长延迟，若逐组串行收尾，乘加单元将因等待归约与加载而频繁停顿。
+\end{enumerate}
+第\ref{chap:chapter4}章围绕跨行尾部组批、公共列右操作数复用与多组ZA软件流水逐一解决上述瓶颈。
+
+\subsection{访存局部性与数据复用}
+
+依据Roofline性能模型\cite{williams2009roofline}，一个算子受限于内存带宽还是计算吞吐，取决于其算术强度（Operational Intensity，即每搬运1字节主存数据所执行的浮点运算次数）。对于FP64精度下的SpMM与SDDMM（每个浮点数占8字节、索引占4字节），忽略缓存复用时的最坏算术强度可近似估计为：
+\begin{itemize}
+  \item 在SpMM中，每个稀疏非零元执行$2N$次浮点运算，最坏需读取1个稀疏值、1个列索引、1行长度为$N$的$B$以及读写$C$；当通过行窗口复用使同一列上的$\bar{r}$个非零元共享同一次$B$行加载、且$C$子块驻留于ZA累加阵列时，有效算术强度随$\bar{r}$与$N$的增大显著提高\cite{hong2019adaptivetiling,jiang2020spmmgpu}。
+  \item 在SDDMM中，每个采样位置执行$2D$次浮点运算，最坏需读取长度为$D$的左、右两个向量（共$16D$字节）并写出1个标量分数，此时单条点积的理论算术强度上限仅为$2D/(16D)=0.125\,\mathrm{FLOP/B}$，属于典型的访存受限计算；唯有通过同行左操作数共享、跨行公共列右操作数复用以及将特征维度分块驻留L1/L2缓存，才能提高实际算术强度并逼近SME多向量乘加吞吐。
+\end{itemize}
+此外，稀疏矩阵的列索引往往跨度巨大且分布不均，直接按原始CSR顺序访问稠密矩阵$B$或$B_T$极易引发末级缓存（LLC）未命中；而在稀疏注意力等复合应用中，SDDMM、行Softmax与SpMM之间若各自落地完整的中间CSR权重数组，还会引入额外的百万级元素整趟读写，进一步恶化端到端访存带宽瓶颈。这正是第\ref{chap:chapter6}章开展Softmax与OP-MCF跨算子融合优化的根本动因。
+
+\section{异构计算资源与并行执行瓶颈}
+
+\subsection{矩阵与向量执行资源}
+
+现代Arm处理器在核内与核间两个层次均呈现明显的计算资源异构性：
+\begin{enumerate}
+  \item \textbf{核内矩阵与向量协同}：支持SME的核心同时具备二维矩阵外积单元与通用向量执行单元。面对极度稀疏的列片段或不足四路的残余采样位置，矩阵单元难以达到理想有效密度，而向量单元处理零散片段的启动与控制开销更低。但两条路径共享片上缓存与加载带宽，如何按延迟预算合理切分工作量并交错调度指令，是核内协同优化的关键\cite{jiang2026asmspmm}。
+  \item \textbf{核间大小核与共享矩阵单元约束}：消费级与工作站Arm芯片（如Apple M4、Apple M5）普遍采用性能核（P-core）与能效核（E-core）混合的异构多核架构，且并非所有核心都独享SME硬件单元——例如M4/M5的矩阵计算资源由核心簇共享，而LX2类服务器平台则每个核心具备独立矩阵单元\cite{jiang2026asmspmm}。当多线程并发调用SME时，共享矩阵单元会引发硬件仲裁竞争，因此不能简单假定线程数翻倍即可获得等比例的矩阵算力增长，需要区分适合承担SME角色与NEON角色的线程配比。
+\end{enumerate}
+
+\subsection{不规则任务与并行负载均衡}
+
+在多线程并行执行SpMM与SDDMM时，稀疏矩阵固有的行度幂律分布会引发严重的负载不均\cite{zheng2023mpspmm}。一方面，若按行数静态均分，包含高度数枢纽节点（hub）的少数线程会承担绝大部分非零计算，其余线程提前空闲等待；另一方面，即便按非零元素总数静态均分，由于不同行块的稀疏聚集度、缓存命中率以及所分配物理核心（性能核/能效核、SME角色/NEON角色）的实际执行速率存在显著差异，静态划分仍会产生明显的并行尾部等待。
+
+引入运行时动态调度（如基于进度监测的工作窃取或共享原子队列领取）能够自适应吸收结构不规则性与核心算力异构性，但同样伴随三类约束：首先，任务划分粒度需保持完整行窗口（SpMM）或完整行块（SDDMM），以确保不同线程写入互斥输出区域、避免跨线程浮点原子累加；其次，任务块过细会增大原子竞争与调度开销，过粗则会降低尾部负载均衡能力；最后，对于承担SME角色的线程，需在线程常驻与单轮外层Streaming作用域内连续处理多个任务块，避免每领取一个任务块都触发高代价的模式切换。第\ref{chap:chapter5}章针对SpMM与SDDMM分别给出了具体的异构并行调度设计。
+
+\section{实验平台与评价方法}
+
+\subsection{硬件平台与软件环境}
+
+本文的算子优化、异构并行与应用验证横跨三类支持Arm SME架构的硬件平台：Apple M5、Apple M4与LX2。平台分工与指令集支持直接相关：LX2具备独立常规SVE与第一代SME外积扩展，暂不支持SME2多向量扩展，因此用于第\ref{chap:chapter3}章与第\ref{chap:chapter5}章SpMM的每核矩阵单元跨平台对照\cite{jiang2026asmspmm}；Apple M4与Apple M5同时支持SME与SME2，其中Apple M4用于第\ref{chap:chapter3}章与第\ref{chap:chapter5}章SpMM实验以及第\ref{chap:chapter4}--\ref{chap:chapter5}章SDDMM跨代对照，Apple M5为第\ref{chap:chapter4}章SDDMM主实验、第\ref{chap:chapter5}章SDDMM并行实验以及第\ref{chap:chapter6}章稀疏注意力完整应用实验的核心测试平台。表\ref{tab:exp-platforms}汇总了各平台的硬件配置与软件工具链。
+
+\begin{table}[htb]
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \caption{本文实验平台硬件配置与软件环境汇总}
+  \label{tab:exp-platforms}
+  \begin{tabular}{@{}p{0.19\linewidth}p{0.29\linewidth}p{0.26\linewidth}p{0.20\linewidth}@{}}
+    \toprule
+    配置项 & Apple M5 & Apple M4 & LX2 \\
+    \midrule
+    核心组织 & 4性能核 + 6能效核 & 4性能核 + 6能效核 & 最多12核 \\
+    向量与SME扩展 & NEON、SME/SME2（仅Streaming SVE，512位） & NEON、SME/SME2（仅Streaming SVE，512位） & 独立SVE、第一代SME（512位，无SME2） \\
+    矩阵单元组织 & 核心簇共享SME & 核心簇共享SME & 每核独立矩阵单元 \\
+    片上缓存 / 内存 & 128\,KB L1D、16\,MB L2 / 16\,GB & 核心簇共享缓存 & 服务器级缓存层次 \\
+    编译器与系统 & Apple Clang 21.0.0（macOS） & Clang 16.0 / Apple Clang & Clang 16.0 \\
+    深度学习框架 & PyTorch 2.15、Transformers 4.57 & —— & —— \\
+    对应论文章节 & 第4、5、6章 & 第3、4、5章 & 第3、5章 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{矩阵逻辑形状与物理布局}
+
+为避免跨章节符号混淆，本文全篇统一矩阵逻辑维度与内存物理布局约定：
+\begin{itemize}
+  \item \textbf{SpMM（第\ref{chap:chapter3}、\ref{chap:chapter5}章）}：稀疏左矩阵$A\in\mathbb{R}^{M\times K}$以CSR为标准输入、经离线转换生成OP-MCF格式；稠密右矩阵$B\in\mathbb{R}^{K\times N}$与输出矩阵$C\in\mathbb{R}^{M\times N}$采用行主序存储，以保证访问$B[k,:]$与写回$C[i,:]$时的连续向量访存。
+  \item \textbf{SDDMM（第\ref{chap:chapter4}、\ref{chap:chapter5}章）}：稀疏采样结构$P\in\{0,1\}^{M\times N}$以CSR表示；左矩阵$A\in\mathbb{R}^{M\times D}$与转置后的右矩阵$B_T=B^\top\in\mathbb{R}^{N\times D}$均按行主序连续存储，输出采样分数$S$按CSR边序号保存。
+  \item \textbf{稀疏注意力应用（第\ref{chap:chapter6}章）}：单头查询、键、值矩阵记为$Q,K\in\mathbb{R}^{N\times d}$与$V\in\mathbb{R}^{N\times d_v}$，$Q$与$K$直接以行主序输入SDDMM，$V$与输出缓冲区按对齐行步长组织以匹配SpMM特征分块并在返回模型时截取有效维度$d_v$。
+\end{itemize}
+
+\subsection{FP64数值精度与统一实验口径}
+
+本文第\ref{chap:chapter3}--\ref{chap:chapter5}章的算子优化与第\ref{chap:chapter6}章的主体应用评估均统一采用\textbf{IEEE 754双精度浮点（FP64）}作为输入、累加与输出精度。选择FP64作为全篇统一基准主要有三点考量：首先，科学计算与部分图谱/稀疏求解任务对双精度具有刚性需求，且已有SpMM基准工作（ASM-SpMM、ArmPL、Cholmod、Eigen等）均以FP64为标准测试口径\cite{jiang2026asmspmm}；其次，统一FP64使SpMM、SDDMM与跨算子应用链路可在同一精度下无缝衔接，避免引入隐式精度转换干扰；最后，针对深度学习推理常用的单精度部署场景，第\ref{chap:chapter6}章专门补充了完整的FP32原生推理链路与端到端对照实验，以验证本文跨算子优化在单精度下的泛化能力。
+
+在计时与对照协议方面，为抑制处理器动态调频（DVFS）、后台系统噪声与缓存冷启动对微基准和应用测量的干扰，本文实验统一执行预热（warmup）后再正式计时，并在不同实现之间采用\textbf{交替配对执行}（如AB/BA或位置与相邻顺序均衡的轮换协议），按逐轮配对加速比的中位数报告整体性能，以消除缓慢温控漂移带来的系统偏差；在进行完整前向的各阶段耗时拆分时，则采用同一测试批次的算术平均值，确保各阶段时间严格满足可加和性。
+
+\subsection{正确性与性能评价指标}
+
+本文所有优化内核与端到端应用在性能测试前均经过严格的数值正确性校验，主要采用以下评价指标：
+\begin{enumerate}
+  \item \textbf{数值一致性与任务指标}：相对独立参考实现计算输出张量的最大绝对误差$\max|y-\hat{y}|$与相对$L_2$误差$\|y-\hat{y}\|_2/\|y\|_2$；在端到端应用验证中，额外检验全部节点或词元的Top-1预测一致率以及下游任务准确率（节点分类准确率与掩码词元预测准确率）。
+  \item \textbf{加速比与几何平均}：给定基线执行时间$T_{\mathrm{base}}$与待测方案执行时间$T_{\mathrm{opt}}$，单案例加速比定义为$S=T_{\mathrm{base}}/T_{\mathrm{opt}}$；跨$p$个矩阵或序列长度的汇总加速比统一采用几何平均$S_{\mathrm{geo}}=\bigl(\prod_{i=1}^{p}S_i\bigr)^{1/p}$，避免极端大值主导统计结果。
+  \item \textbf{微架构效率与预处理摊销}：在机制分析中，结合末级缓存（LLC）未命中率、硬件性能计数器测得的每条指令平均周期数（CPI）、单点积周期数、SME利用率与能效（GFLOPS/W）解释性能来源；对于依赖固定稀疏结构的离线预处理，采用盈亏平衡复用次数$R_{\mathrm{be}}=T_{\mathrm{prep}}/(T_{\mathrm{base}}-T_{\mathrm{opt}})$与不同复用次数下的含预处理摊销加速比刻画适用边界。
+\end{enumerate}
+
+\section{本章小结}
+
+本章介绍了本文研究涉及的稀疏矩阵表示、Arm SME/SME2体系结构特性以及统一实验口径。CSR与二维块压缩在零填充和访存规则性上各有局限，而SpMM与SDDMM分别受输入稀疏与输出稀疏约束，对应着SME谓词外积与SME2多向量乘加两类不同的硬件执行路径。进一步结合算术强度、核内矩阵-向量协同与异构多核负载特征，明确了后续各章需要解决的核心性能瓶颈，并统一了硬件平台、内存布局、FP64主实验精度及评价指标。

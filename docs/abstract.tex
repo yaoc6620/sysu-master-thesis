@@ -1,0 +1,33 @@
+% !TeX root = ../main.tex
+\sysusetup{
+  keywords  = {Arm SME, 稀疏矩阵计算, SpMM, SDDMM, 异构多核, 稀疏注意力},
+  keywords* = {Arm SME, Sparse Matrix Computation, SpMM, SDDMM, Heterogeneous Multi-Core, Sparse Attention}
+}
+
+\begin{abstract}
+稀疏矩阵-稠密矩阵乘法（SpMM）与采样稠密-稠密矩阵乘法（SDDMM）分别对应输入稀疏与输出稀疏两类核心计算，广泛存在于科学计算、图神经网络与长序列稀疏注意力模型中。Armv9-A体系结构引入的可伸缩矩阵扩展（SME/SME2）为CPU提供了二维矩阵累加阵列（ZA）、谓词外积指令与多向量乘加指令，使处理器在片上具备了较高的矩阵计算吞吐能力。但实际稀疏矩阵普遍存在非零分布不规则、行度差异大等特征，叠加Arm平台大小核异构、共享SME计算单元约束以及稀疏注意力链路中的格式转换与中间数据搬运，常规稠密分块或向量实现难以充分发挥SME硬件性能。
+
+本文针对Arm SME架构上的稀疏矩阵计算与稀疏注意力应用，开展了从单核双算子优化、异构多核并行到跨算子融合的系统研究与实现：
+
+在输入稀疏SpMM优化方面，针对固定二维稠密块压缩在高度离散矩阵上零填充严重的问题，采用基于行窗口与位置掩码无冲突列合并的OP-MCF格式，在单个向量加载槽内聚合多列互补非零元素；在计算内核中结合多ZA子块并行外积、软件预取与矩阵-向量混合微内核协同，缓解稀疏访存延迟并利用空闲向量资源。在Apple M4单线程FP64下，12个真实图数据集相对Cholmod获得$3.37\times$至$7.91\times$的加速，SuiteSparse 80个矩阵相对Cholmod与MP-SpMM的几何平均加速比分别为$4.78\times$和$2.94\times$（LX2平台分别为$4.32\times$和$2.62\times$）。
+
+在输出稀疏SDDMM优化方面，针对二维外积在稀疏输出下产生大量无效乘加的局限，转向SME2多向量逐元素乘加指令与ZA一维累加视图，构建同行共享左操作数的四路采样点积内核；进一步引入跨行尾部组批（将四路内核覆盖率由71.26\%提升至99.99\%）、局部窗口内基于公共列集合的跨行右操作数复用，以及固定ZA布局的多组软件流水调度（使平均CPI降低11.28\%、单点积周期数由19.47降至17.50）。在Apple M5单线程FP64下，通用稀疏矩阵集上相对NEON取得$2.10\times$至$2.90\times$加速（$D=256$时M4、M5几何平均分别为$2.81\times$与$2.75\times$），12个真实图上取得$1.95\times$几何平均加速（最高$3.25\times$），并实测给出了离线计划的盈亏平衡复用次数。
+
+在异构多核并行调度方面，面向性能核/能效核算力差异与核心簇共享SME资源的约束，SpMM采用完整行窗口初始映射、滑动窗口进度监测与动态工作窃取，在M4上相对无均衡基线获得$1.01\times$至$2.90\times$加速；SDDMM采用完整行块划分、常驻线程池、外层Streaming作用域复用及SME/NEON角色共享原子队列，在M4与M5上于10线程内实现稳定扩展，并在M5上相对按采样位置静态均分在四个图数据集上取得$1.12\times$至$1.40\times$加速。
+
+在跨算子优化与应用验证方面，将优化后的SDDMM与SpMM接入图节点分类（ogbn-arxiv，3层Graph Transformer）和长文本掩码预测（WikiText-2，12层Longformer-base-4096）两类完整模型。在固定稀疏结构下，复用离线任务计划并预建CSR至OP-MCF的数值位置映射$\pi(e)$，同时将L1行分块向量化Softmax与OP-MCF槽位直写融合，省去中间CSR权重数组的整趟读写。在Apple M5单线程上，两类应用在FP64与FP32下均保持100.00\%的Top-1预测一致率与原有任务准确率：相对原生框架基线，图节点分类分别获得$2.32\times$（FP64）与$3.09\times$（FP32）的完整前向加速，Longformer在512至4,096序列长度上取得$1.05\times$至$1.15\times$（FP64）与$1.07\times$至$1.21\times$（FP32）的稳定正收益；相对同链路NEON基线，平均前向耗时缩减约25\%至28\%，阶段拆分亦定量刻画了融合后的低衔接成本及非稀疏模型层对端到端加速上限的制约。
+\end{abstract}
+
+\begin{abstract*}
+Sparse matrix computations are core kernels in scientific simulation, graph neural networks (GNNs), and long-context sparse attention models, where Sparse Matrix-Matrix Multiplication (SpMM) and Sampled Dense-Dense Matrix Multiplication (SDDMM) represent input-sparse and output-sparse paradigms, respectively. The Armv9-A Scalable Matrix Extension (SME/SME2) equips general-purpose CPUs with a two-dimensional matrix accumulator array (ZA), predicated outer-product instructions, and multi-vector multiply-accumulate instructions. However, irregular non-zero distributions, heterogeneous multi-core architectures with shared SME units, and cross-operator format conversion and memory traffic in sparse attention pipelines hinder translating this hardware throughput into end-to-end speedups.
+
+Focusing on sparse matrix computation optimization and applications on Arm SME, this thesis conducts a systematic study across four levels:
+
+First, for input-sparse SpMM, to eliminate zero padding in fixed two-dimensional block formats, we adopt the outer-product-oriented OP-MCF format based on row-window partitioning and conflict-free column merging via row position masks, packing complementary columns into shared vector slots. Combined with multi-ZA-tile parallel accumulation, data prefetching, and a matrix-vector hybrid micro-kernel, single-threaded FP64 SpMM on Apple M4 achieves $3.37\times$ to $7.91\times$ speedups over Cholmod across 12 real-world graphs, and geometric mean speedups of $4.78\times$ over Cholmod and $2.94\times$ over MP-SpMM on 80 SuiteSparse matrices ($4.32\times$ and $2.62\times$ on LX2).
+
+Second, for output-sparse SDDMM, to avoid wasted outer-product computation on sparse outputs, we design a four-way sampled dot-product kernel using SME2 multi-vector FMLA instructions and the one-dimensional ZA vector view with intra-row left-operand sharing. We further introduce cross-row tail batching (raising four-way coverage from 71.26\% to 99.99\%), cross-row right-operand reuse via shared column sets, and multi-group ZA software pipelining (reducing average CPI by 11.28\% and cycles per dot product from 19.47 to 17.50). On single-threaded Apple M5 (FP64), our SDDMM achieves $2.10\times$ to $2.90\times$ speedups over NEON on general sparse matrices (geometric mean $2.81\times$ on M4 and $2.75\times$ on M5 at $D=256$), and a $1.95\times$ geometric mean speedup (up to $3.25\times$) across 12 graphs, alongside reuse break-even amortization analysis.
+
+Third, for heterogeneous performance/efficiency cores and shared SME resources, we employ row-window initial mapping with runtime progress monitoring and dynamic work stealing for SpMM, and whole-row-block partitioning with a persistent thread pool, outer-scope Streaming reuse, and a shared atomic queue across SME and NEON roles for SDDMM. Dynamic balancing accelerates SpMM by $1.01\times$ to $2.90\times$ over the unbalanced baseline on M4; for SDDMM, it scales steadily up to 10 threads on M4 and M5 and yields $1.12\times$ to $1.40\times$ speedups over static equal-NNZ partitioning on four graphs on M5.
+
+Fourth, we integrate the optimized SDDMM and SpMM into graph node classification (3-layer Graph Transformer on ogbn-arxiv) and long-document masked language modeling (12-layer Longformer-base-4096 on WikiText-2). Under fixed sparse structures, we combine offline plan reuse, CSR-to-OP-MCF value position mapping $\pi(e)$, and cross-operator fusion of L1 row-chunked vectorized Softmax with direct OP-MCF slot write-back, eliminating intermediate CSR weight array traffic. On single-threaded Apple M5, both applications maintain 100.00\% Top-1 agreement and exact downstream accuracy under FP64 and FP32: against native frameworks, graph node classification achieves $2.32\times$ (FP64) and $3.09\times$ (FP32) end-to-end speedups, while Longformer achieves $1.05\times$--$1.15\times$ (FP64) and $1.07\times$--$1.21\times$ (FP32) across lengths 512--4,096; against the unified NEON baseline, average latency drops by 25\%--28\%, with stage breakdowns quantifying both low fusion overhead and the non-sparse layer ceiling.
+\end{abstract*}

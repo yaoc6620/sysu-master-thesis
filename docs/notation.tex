@@ -1,0 +1,32 @@
+% !TeX root = ../main.tex
+\begin{notation}
+\begin{notationlist}{7.5em}
+  \item[SME / SME2] Arm可伸缩矩阵扩展及其第二代架构（Scalable Matrix Extension）
+  \item[SVE / SVL] Arm可伸缩向量扩展（Scalable Vector Extension）与流向量长度（Streaming Vector Length）
+  \item[NEON] Arm固定128位高级单指令多数据向量扩展（Advanced SIMD）
+  \item[ZA] Arm SME专用的二维矩阵累加存储阵列（$\mathrm{SVL}\times\mathrm{SVL}$比特）
+  \item[FMOPA] SME浮点谓词外积累加指令（Floating-point Outer Product and Accumulate）
+  \item[FMLA] SME2多向量融合乘加指令（Multi-vector Fused Multiply-Add）
+  \item[SpMM] 稀疏矩阵-稠密矩阵乘法（Sparse Matrix-Matrix Multiplication）
+  \item[SDDMM] 采样稠密-稠密矩阵乘法（Sampled Dense-Dense Matrix Multiplication）
+  \item[CSR] 压缩稀疏行存储格式（Compressed Sparse Row）
+  \item[BCSR] 块压缩稀疏行存储格式（Block Compressed Sparse Row）
+  \item[OP-MCF] 面向外积计算的矩阵单元压缩格式（Outer-Product-based Matrix Unit Compression Format）
+  \item[GNN] 图神经网络（Graph Neural Network）
+  \item[CPI] 每条指令平均周期数（Cycles Per Instruction）
+  \item[LLC] 末级缓存（Last-Level Cache）
+  \item[$M, K, N, D$] 矩阵行数、公共维、输出列数与点积特征维度
+  \item[$E$] 稀疏矩阵非零元素总数或采样位置总数
+  \item[$P, \Omega, \Omega_i$] 二值稀疏采样矩阵、采样位置集合及第$i$行对应的列集合
+  \item[$d_i$] 稀疏矩阵第$i$行的非零元素个数（行度）
+  \item[$A, B, C$] SpMM的稀疏输入矩阵、稠密输入矩阵与稠密输出矩阵
+  \item[$B_T, S$] SDDMM中转置后的行主序右操作数矩阵$B^\top$与稀疏采样输出分数矩阵
+  \item[$Q, K, V, Y$] 稀疏注意力层的查询、键、值矩阵与单头聚合输出矩阵
+  \item[$L, r$] 流向量元素个数（或长文本序列长度）与局部滑动窗口单侧半径
+  \item[$\pi(e)$] CSR采样位置序号$e$至OP-MCF压缩数值槽位的一一位置映射
+  \item[$a^{\mathrm{csr}}, a^{\mathrm{pack}}$] 按CSR顺序与OP-MCF压缩槽位顺序保存的注意力权重数组
+  \item[$S, S_{\mathrm{geo}}$] 相对基线的加速比与跨多组测试案例的几何平均加速比
+  \item[$R_{\mathrm{be}}$] 离线预处理开销的盈亏平衡复用次数
+  \item[$\eta_{\mathrm{hybrid}}$] 矩阵与向量混合微内核的协同执行效率
+\end{notationlist}
+\end{notation}
