@@ -91,9 +91,9 @@
  \end{tabular}
 \end{table}
 
-\subsection{压缩格式与计算内核消融}
+\subsection{单线程累计消融分析}
 
-累计消融在M4平台上固定$N=1024$并采用单线程，以关闭多线程的MP-SpMM为Base。依次加入基础SME外积实现、多子块并行（MT）、OP-MCF格式（FM）、流水与数据预取（PR）、矩阵与向量协同（VC）。所有阶段相对同一个Base归一化，如图\ref{fig:spmm-ablation-results}所示，用于区分仅使用矩阵指令与针对SME进行系统优化的效果。
+单线程整体累计消融在M4平台上固定$N=1024$，以关闭多线程的MP-SpMM为Base，依次加入基础SME外积实现、多子块并行（MT）、OP-MCF格式（FM）、流水与数据预取（PR）以及矩阵与向量协同（VC）。所有阶段相对同一个Base归一化，如图\ref{fig:spmm-ablation-results}所示，用于逐项量化各层优化的累计贡献。
 
 \begin{figure}[htb]
  \centering
@@ -105,6 +105,10 @@
 直接使用SME仅得到$1.04\times$至$1.28\times$的加速，说明指令吞吐能力并不能自动消除稀疏输入造成的低利用率。加入MT后，FY-RSR从$1.28\times$提高到$2.92\times$，ddi从$1.04\times$提高到$2.18\times$；加入FM后，二者进一步达到$4.23\times$和$2.63\times$。这说明独立累加任务的增加与稀疏数据表示的适配是两项互补优化：前者扩大可并行执行的计算，后者提高每次数据供给的有效程度。
 
 PR在四个输入上进一步带来约2.8\%至6.3\%的增量收益；VC使完整方案相对Base的加速比分别达到FY-RSR的$4.83\times$、rCA的$2.12\times$、ddi的$2.98\times$与ppi的$3.24\times$（增量收益按相邻阶段加速比之比计算）。
+
+\subsection{压缩格式与微内核机制分析}
+
+为进一步解释上述消融中格式压缩、多子块展开与软件预取各自的作用机制，本节分别考察OP-MCF槽位有效非零数、不同ZA子块数量的性能变化以及预取前后的末级缓存未命中率。
 
 格式机制采用每个稀疏数值向量槽的平均有效非零数描述。这一指标沿用ASM-SpMM的定义，其统计思路与DTC-SpMM和Acc-SpMM中的MeanNnzTC指标相近\cite{fan2024dtcspmm,zhao2025accspmm}，但这里的基本单位是SME数值向量槽。若输入含$\mathrm{NNZ}$个非零元素，转换后需要$Q$个数值槽，则
 \begin{equation}
